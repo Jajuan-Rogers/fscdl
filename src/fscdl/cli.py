@@ -285,6 +285,23 @@ def _apply_cli_overrides(cfg: Config, args: argparse.Namespace) -> Config:
     return Config(**data)
 
 
+def _ensure_directory(target_dir: Path, console: Console, *, quiet: bool = False) -> bool:
+    """Create ``target_dir`` (and parents) if missing, printing a yellow notice when created."""
+    from rich.markup import escape
+
+    existed = target_dir.exists()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        console.print(f"[bold #ff5252]✗[/] Could not create directory {escape(str(target_dir))}: {exc}")
+        return False
+    if not existed and not quiet:
+        console.print(
+            f"[bold yellow]![/] [yellow]Directory {escape(str(target_dir))} did not exist — created it.[/yellow]"
+        )
+    return True
+
+
 def _handle_config(args: argparse.Namespace, console: Console) -> int:
     action = args.config_command or "show"
     cfg_path = get_config_path()
@@ -315,10 +332,7 @@ def _handle_config(args: argparse.Namespace, console: Console) -> int:
             console.print(f"[bold #00e676]✓[/] Cleared [cyan]{key}[/] in [dim]{saved}[/dim]")
         else:
             target_dir, _, _ = resolve_output_target(val)
-            try:
-                target_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                console.print(f"[bold #ff5252]✗[/] Could not create directory {target_dir}: {exc}")
+            if not _ensure_directory(target_dir, console):
                 return 1
             console.print(f"[bold #00e676]✓[/] Default output set to [bold white]{val}[/] [dim]({saved})[/dim]")
         return 0
@@ -331,10 +345,7 @@ def _handle_config(args: argparse.Namespace, console: Console) -> int:
             return 2
         if key == "default_output" and val is not None:
             target_dir, _, _ = resolve_output_target(val)
-            try:
-                target_dir.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                console.print(f"[bold #ff5252]✗[/] Could not create directory {target_dir}: {exc}")
+            if not _ensure_directory(target_dir, console):
                 return 1
         shown = "not set" if val is None else val
         console.print(f"[bold #00e676]✓[/] Set [cyan]{key}[/] = [bold white]{shown}[/] [dim]({saved})[/dim]")
@@ -431,10 +442,7 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
     if inferred_format and args.audio_format is None and inferred_format in VALID_AUDIO_FORMATS:
         cfg.audio_format = inferred_format
 
-    try:
-        output_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        console.print(f"[bold #ff5252]✗[/] Could not create output directory {output_dir}: {exc}")
+    if not _ensure_directory(output_dir, console, quiet=args.quiet):
         return 1
 
     display = DownloadDisplay(
