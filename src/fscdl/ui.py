@@ -28,8 +28,10 @@ TaskPhase = Literal[
     "failed",
 ]
 
-# Smooth braille spinner frames
+# Smooth braille spinner frames & Nerd Font status icons
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+_ICON_CHECK = "\U000f0e1e"  # nf-md-check_bold
+_ICON_XMARK = "\uf00d"      # nf-fa-xmark
 
 # Signature fscdl palette for crisp thin horizontal bars (never blend vertically when stacked)
 _DOWNLOAD_GRADIENT = ((255, 85, 0), (255, 160, 30), (255, 215, 64))
@@ -174,11 +176,11 @@ def render_single_line_task(
 
     # 1) Status glyph (2 cols: icon + space)
     if state.phase == "done":
-        icon, icon_style = "✓", f"bold {_DONE_COLOR}"
+        icon, icon_style = _ICON_CHECK, f"bold {_DONE_COLOR}"
     elif state.phase == "skipped":
         icon, icon_style = "↷", f"bold {_SKIP_COLOR}"
     elif state.phase == "failed":
-        icon, icon_style = "✗", f"bold {_FAIL_COLOR}"
+        icon, icon_style = _ICON_XMARK, f"bold {_FAIL_COLOR}"
     elif state.phase == "retrying":
         icon, icon_style = spinner, f"bold {_RETRY_COLOR}"
     elif state.phase == "postprocessing":
@@ -324,16 +326,16 @@ def render_overall_line(
 
     stats_parts = [pct_str, counter]
     if max_w >= 68:
-        stats_parts.append(f"✓{succeeded}")
+        stats_parts.append(f"{_ICON_CHECK}{succeeded}")
         if skipped:
             stats_parts.append(f"↷{skipped}")
         if failed:
-            stats_parts.append(f"✗{failed}")
+            stats_parts.append(f"{_ICON_XMARK}{failed}")
     if max_w >= 80 and aggregate_speed > 0 and not done_all:
         stats_parts.append(format_speed(aggregate_speed))
 
     tail_str = " ".join(stats_parts)
-    prefix_icon = "✓ " if done_all else f"{spinner} "
+    prefix_icon = f"{_ICON_CHECK} " if done_all else f"{spinner} "
     prefix_style = f"bold {_DONE_COLOR}" if done_all else ("bold #00e5ff" if is_recovery_pass else "bold #ff7722")
     fixed = cell_len(prefix_icon) + 1 + 1 + cell_len(tail_str)
     remaining = max(8, max_w - fixed)
@@ -524,15 +526,24 @@ class DownloadDisplay:
             return
 
         if not self.is_single:
+            target = self._live.console if self._live is not None else self.console
             if status == "done":
-                tag = "recovered" if recovered else (detail or "done")
-                self.print_event(_DONE_COLOR, "✓", f"{display_title} [dim]({tag})[/dim]")
+                extra = " [dim](recovered)[/dim]" if recovered else (f" [dim]({detail})[/dim]" if detail else "")
+                target.print(
+                    f"{display_title}{extra} [bold {_DONE_COLOR}]{_ICON_CHECK}[/]",
+                    no_wrap=True,
+                    overflow="ellipsis",
+                )
             elif status == "skipped":
                 if self.verbose:
                     self.print_event(_SKIP_COLOR, "↷", f"{display_title} [dim](already exists)[/dim]")
             elif status == "failed":
                 msg = f" [dim]— {detail}[/dim]" if detail else ""
-                self.print_event(_FAIL_COLOR, "✗", f"{display_title}{msg}")
+                target.print(
+                    f"{display_title}{msg} [bold {_FAIL_COLOR}]{_ICON_XMARK}[/]",
+                    no_wrap=True,
+                    overflow="ellipsis",
+                )
             elif status == "deferred" and self.verbose:
                 msg = f" [dim]— {detail}[/dim]" if detail else ""
                 self.print_event(_RETRY_COLOR, "↻", f"{display_title} [dim](queued for recovery)[/dim]{msg}")
@@ -631,7 +642,7 @@ def print_summary(
         parts.append("[dim]nothing to download[/dim]")
 
     timing = format_duration(elapsed)
-    icon = f"[bold {_DONE_COLOR}]✓[/]" if failed == 0 else f"[bold {_RETRY_COLOR}]![/]"
+    icon = f"[bold {_DONE_COLOR}]{_ICON_CHECK}[/]" if failed == 0 else f"[bold {_RETRY_COLOR}]![/]"
     summary = f"{icon} " + " · ".join(parts) + f" [dim]in {timing} → {output_dir}[/dim]"
     console.print(summary)
 

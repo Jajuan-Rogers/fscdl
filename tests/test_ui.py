@@ -90,3 +90,23 @@ def test_bar_sits_right_next_to_title_and_uses_thin_glyphs() -> None:
     assert "My Mix ━" in overall
     assert "█" not in overall
 
+
+def test_finish_task_uses_nerd_font_icons() -> None:
+    import io
+
+    buf = io.StringIO()
+    console = Console(file=buf, width=100, force_terminal=True, color_system="truecolor")
+    display = DownloadDisplay(console=console, total_items=2, collection_title="Playlist")
+    display.register_task("a", "Artist - Good Track")
+    display.finish_task("a", "done")
+    display.register_task("b", "Artist - Bad Track")
+    display.finish_task("b", "failed", detail="network error")
+
+    output = buf.getvalue()
+    assert "(done)" not in output
+    assert "Artist - Good Track" in output
+    assert "\U000f0e1e" in output  # nf-md-check_bold
+    assert "Artist - Bad Track" in output
+    assert "\uf00d" in output  # nf-fa-xmark
+
+
