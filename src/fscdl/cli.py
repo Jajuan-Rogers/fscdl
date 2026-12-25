@@ -314,6 +314,12 @@ def _handle_config(args: argparse.Namespace, console: Console) -> int:
         if val is None:
             console.print(f"[bold #00e676]✓[/] Cleared [cyan]{key}[/] in [dim]{saved}[/dim]")
         else:
+            target_dir, _, _ = resolve_output_target(val)
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                console.print(f"[bold #ff5252]✗[/] Could not create directory {target_dir}: {exc}")
+                return 1
             console.print(f"[bold #00e676]✓[/] Default output set to [bold white]{val}[/] [dim]({saved})[/dim]")
         return 0
 
@@ -323,6 +329,13 @@ def _handle_config(args: argparse.Namespace, console: Console) -> int:
         except ValueError as exc:
             console.print(f"[bold #ff5252]✗[/] {exc}")
             return 2
+        if key == "default_output" and val is not None:
+            target_dir, _, _ = resolve_output_target(val)
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                console.print(f"[bold #ff5252]✗[/] Could not create directory {target_dir}: {exc}")
+                return 1
         shown = "not set" if val is None else val
         console.print(f"[bold #00e676]✓[/] Set [cyan]{key}[/] = [bold white]{shown}[/] [dim]({saved})[/dim]")
         return 0
@@ -417,6 +430,12 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
     output_dir, custom_stem, inferred_format = resolve_output_target(raw_output)
     if inferred_format and args.audio_format is None and inferred_format in VALID_AUDIO_FORMATS:
         cfg.audio_format = inferred_format
+
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        console.print(f"[bold #ff5252]✗[/] Could not create output directory {output_dir}: {exc}")
+        return 1
 
     display = DownloadDisplay(
         console=console,

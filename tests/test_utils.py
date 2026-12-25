@@ -83,6 +83,13 @@ def test_resolve_output_target_directory_vs_file(tmp_path: Path) -> None:
     assert stem == "my song"
     assert fmt == "m4a"
 
+    # Non-existent path ending with slash is treated as a directory even if named with .m4a
+    trailing_dir = f"{tmp_path / 'folder.m4a'}/"
+    d, stem, fmt = resolve_output_target(trailing_dir)
+    assert d == (tmp_path / "folder.m4a").resolve()
+    assert stem is None
+    assert fmt is None
+
     # Existing directory named with .mp3 should still be treated as directory
     weird_dir = tmp_path / "folder.mp3"
     weird_dir.mkdir()

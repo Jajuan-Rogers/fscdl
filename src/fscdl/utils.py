@@ -150,9 +150,10 @@ def resolve_output_target(raw_output: str | Path) -> tuple[Path, str | None, str
       returns ``(parent_dir, stem, ext_without_dot)``.
     - Otherwise treats ``raw_output`` as a directory and returns ``(dir, None, None)``.
     """
-    expanded = Path(os.path.expandvars(str(raw_output))).expanduser()
+    raw_str = str(raw_output)
+    expanded = Path(os.path.expandvars(raw_str)).expanduser()
 
-    if expanded.exists() and expanded.is_dir():
+    if raw_str.endswith(("/", "\\")) or (expanded.exists() and expanded.is_dir()):
         return expanded.resolve(), None, None
 
     suffix = expanded.suffix.lower()
