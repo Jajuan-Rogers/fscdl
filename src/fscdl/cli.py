@@ -173,6 +173,13 @@ def _add_download_options(parser: argparse.ArgumentParser) -> None:
         help="Limit download speed (e.g. 5M, 800K).",
     )
     parser.add_argument(
+        "--diff",
+        dest="diff_mode",
+        action="store_true",
+        default=False,
+        help="Check saved dir and download only missing/new tracks from a playlist or likes.",
+    )
+    parser.add_argument(
         "--rename",
         action="store_true",
         default=False,
@@ -221,11 +228,11 @@ def _build_parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  fscdl get https://soundcloud.com/artist/track -o ~/Music\n"
             "  fscdl get https://soundcloud.com/artist/sets/album -o ~/Music/albums\n"
-            "  fscdl get https://soundcloud.com/artist/track -o ~/Music/song.mp3\n"
             "  fscdl get https://soundcloud.com/artist/track -o ~/Music/song.m4a\n"
+            "  fscdl diff https://soundcloud.com/artist/sets/album\n"
             "  fscdl config set token <YOUR_OAUTH_TOKEN>\n"
             "  fscdl likes -o ~/Music/Likes\n"
-            "  fscdl likes --limit 25\n"
+            "  fscdl likes --diff\n"
             "  fscdl config output ~/Music/SoundCloud\n"
             "  fscdl config show\n"
         ),
@@ -246,6 +253,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_get.add_argument("link", help="SoundCloud (or yt-dlp supported) URL to download.")
     _add_download_options(p_get)
+
+    # ---- diff ----
+    p_diff = sub.add_parser(
+        "diff",
+        help="Download only new/missing tracks from a playlist compared to your saved dir.",
+        description=(
+            "Check the configured output directory (or -o) for an existing playlist using "
+            "fast .fscdl-playlist.json manifests and download only the missing tracks in parallel."
+        ),
+    )
+    p_diff.add_argument("link", help="Playlist, set, or likes URL to sync.")
+    _add_download_options(p_diff)
 
     # ---- likes ----
     p_likes = sub.add_parser(
@@ -593,11 +612,15 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
             console.print(f"[bold #ff5252]✗[/] {exc}")
             return 1
 
-    # If --rename or --limit is requested, probe before starting Rich Live
+    # If --rename, --limit, or --diff is requested, probe before starting Rich Live
     pre_resolved = None
+    diff_mode = bool(getattr(args, "diff_mode", False))
     limit = getattr(args, "limit", None)
-    if getattr(args, "rename", False) or (limit is not None and limit > 0):
+    if diff_mode or getattr(args, "rename", False) or (limit is not None and limit > 0):
+        from rich.markup import escape
+
         from fscdl.artwork import extract_artwork_url
+        from fscdl.manifest import diff_playlist_targets, find_existing_playlist_folder
 
         try:
             with console.status("[bold #ff7722]Fetching track info…[/]", spinner="dots"):
@@ -607,6 +630,9 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
             return 1
 
         collection_title, targets, is_playlist = engine._build_targets(args.link, info)
+        pl_id = str(info["id"]) if is_playlist and info.get("id") is not None else None
+        pl_url = normalize_url(info.get("webpage_url") or args.link) if is_playlist else None
+
         if limit is not None and limit > 0:
             targets = targets[:limit]
             total_limited = len(targets)
@@ -618,6 +644,40 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
             console.print("[bold yellow]![/] No downloadable tracks found.")
             return 0
 
+        existing_folder: Path | None = None
+        if diff_mode and is_playlist:
+            existing_folder, manifest = find_existing_playlist_folder(
+                output_dir,
+                playlist_url=pl_url or "",
+                playlist_id=pl_id,
+                playlist_title=collection_title,
+            )
+            missing, present = diff_playlist_targets(targets, existing_folder, manifest)
+            if existing_folder is not None and not missing:
+                if not args.quiet:
+                    console.print(
+                        f"[bold #00e676]\U000f0e1e[/] [bold white]{escape(collection_title)}[/] "
+                        f"is up to date [dim]({len(present)}/{len(targets)} tracks in {escape(str(existing_folder))})[/dim]"
+                    )
+                return 0
+            if not args.quiet:
+                if existing_folder is not None:
+                    console.print(
+                        f"[bold #00d7ff]↻[/] [bold white]{escape(collection_title)}[/]: "
+                        f"{len(present)} already present, [bold #ffd54f]{len(missing)} missing[/] "
+                        f"[dim]→ {escape(str(existing_folder))}[/dim]"
+                    )
+                else:
+                    console.print(
+                        f"[bold yellow]![/] [yellow]{escape(collection_title)} not found in "
+                        f"{escape(str(output_dir))} — downloading all {len(missing)} tracks.[/yellow]"
+                    )
+            if args.dry_run:
+                for t in missing:
+                    console.print(f"  [dim]missing:[/dim] {escape(t.display_title)}")
+                return 0
+            targets = missing
+
         if getattr(args, "rename", False) and not rename_targets_interactive(
             targets,
             is_playlist=is_playlist,
@@ -625,7 +685,15 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
             console=console,
         ):
             return 130
-        pre_resolved = (collection_title, targets, is_playlist, extract_artwork_url(info))
+        pre_resolved = (
+            collection_title,
+            targets,
+            is_playlist,
+            extract_artwork_url(info),
+            pl_url,
+            pl_id,
+            existing_folder,
+        )
 
     # Clean Ctrl+C handling: signal workers, restore terminal cleanly
     interrupted = False
@@ -640,12 +708,15 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
     try:
         with display:
             if pre_resolved is not None:
-                c_title, targets, is_pl, c_art = pre_resolved
+                c_title, targets, is_pl, c_art, pl_url, pl_id, folder_override = pre_resolved
                 summary = engine.download_targets(
                     c_title,
                     targets,
                     is_playlist=is_pl,
                     collection_artwork_url=c_art,
+                    playlist_url=pl_url,
+                    playlist_id=pl_id,
+                    target_folder_override=folder_override,
                 )
             else:
                 summary = engine.download_url(args.link)
@@ -672,7 +743,7 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
         failed=summary.failed,
         recovered=summary.recovered,
         elapsed=summary.elapsed,
-        output_dir=str(output_dir),
+        output_dir=str(summary.output_dir),
         failed_items=summary.failed_items,
         quiet=args.quiet,
     )
@@ -713,7 +784,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     # Convenience: allow `fscdl <URL> [-o ...]` as shorthand for `fscdl get <URL> [-o ...]`
-    if args_list and not args_list[0].startswith("-") and args_list[0] not in {"get", "likes", "config", "info"}:
+    if args_list and not args_list[0].startswith("-") and args_list[0] not in {"get", "diff", "likes", "config", "info"}:
         if looks_like_url(args_list[0]):
             args_list = ["get", *args_list]
 
@@ -726,6 +797,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     console = Console()
 
     if args.command == "get":
+        return _handle_get(args, console)
+    if args.command == "diff":
+        args.diff_mode = True
         return _handle_get(args, console)
     if args.command == "likes":
         return _handle_likes(args, console)

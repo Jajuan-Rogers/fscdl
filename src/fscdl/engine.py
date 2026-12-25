@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from fscdl.artwork import extract_artwork_url
 from fscdl.config import Config
+from fscdl.manifest import PlaylistManifest, open_or_create_manifest
 from fscdl.ui import DownloadDisplay
 from fscdl.utils import (
     AUDIO_EXTENSIONS,
@@ -597,6 +598,9 @@ class DownloadEngine:
         return playlist_title, targets, True
 
     def _target_output_dir(self, target: TrackTarget, is_playlist: bool) -> Path:
+        override = getattr(self, "_playlist_folder_override", None)
+        if is_playlist and override is not None:
+            return override
         if is_playlist and self.config.playlist_subfolder and target.playlist_title:
             return self.output_dir / sanitize_filename(target.playlist_title, fallback="playlist")
         return self.output_dir
@@ -1021,11 +1025,15 @@ class DownloadEngine:
         if self.display:
             self.display.clear_task("probe")
         collection_title, targets, is_playlist = self._build_targets(url, info)
+        pl_id = str(info["id"]) if is_playlist and info.get("id") is not None else None
+        pl_url = normalize_url(info.get("webpage_url") or url) if is_playlist else None
         return self.download_targets(
             collection_title,
             targets,
             is_playlist=is_playlist,
             collection_artwork_url=extract_artwork_url(info),
+            playlist_url=pl_url,
+            playlist_id=pl_id,
             started_at=started_at,
         )
 
@@ -1036,14 +1044,17 @@ class DownloadEngine:
         *,
         is_playlist: bool,
         collection_artwork_url: str | None = None,
+        playlist_url: str | None = None,
+        playlist_id: str | None = None,
+        target_folder_override: Path | None = None,
         started_at: float | None = None,
     ) -> RunSummary:
-        """Download already-probed TrackTarget entries (used by both download_url and --rename)."""
+        """Download already-probed TrackTarget entries (used by download_url, --rename, and diff)."""
         if started_at is None:
             started_at = time.monotonic()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         summary = RunSummary(
-            output_dir=self.output_dir,
+            output_dir=target_folder_override or self.output_dir,
             is_playlist=is_playlist,
             collection_title=collection_title,
             collection_artwork_url=collection_artwork_url,
@@ -1060,101 +1071,141 @@ class DownloadEngine:
                 f"URL is a playlist ({len(targets)} tracks) — saving into folder '{self.output_dir}'."
             )
 
-        # Fast path: single track
-        if not is_playlist or len(targets) == 1:
-            res = self._download_single(targets[0], is_playlist=is_playlist, is_recovery=False)
-            summary.results.append(res)
-            if res.status == "done":
-                summary.succeeded = 1
-            elif res.status == "skipped":
-                summary.skipped = 1
-            else:
-                summary.failed = 1
-                summary.failed_items.append((targets[0].display_title, res.error))
-                if self.display:
-                    self.display.finish_task(targets[0].task_id, "failed", title=targets[0].display_title, detail=res.error)
-            summary.elapsed = time.monotonic() - started_at
-            return summary
+        self._playlist_folder_override = target_folder_override
+        manifest: PlaylistManifest | None = None
+        if is_playlist and not self.dry_run:
+            pl_folder = self._target_output_dir(targets[0], is_playlist=True)
+            manifest = open_or_create_manifest(
+                pl_folder,
+                playlist_url=playlist_url or "",
+                playlist_title=collection_title,
+                playlist_id=playlist_id,
+            )
 
-        # Parallel pass for playlists / collections
-        deferred_for_recovery: list[TrackResult] = []
-        auto_parallel_cap = 64
-        if self.config.concurrency <= 0:
-            workers = max(1, min(len(targets), auto_parallel_cap))
-        else:
-            workers = max(1, min(self.config.concurrency, len(targets)))
+        def _record_result(res: TrackResult) -> None:
+            if manifest is not None and res.status in ("done", "skipped") and res.filepath:
+                key = res.target.archive_key or res.target.url
+                manifest.record_track(
+                    key=key,
+                    entry_id=res.target.entry_id,
+                    url=res.target.url,
+                    title=res.target.title,
+                    uploader=res.target.uploader,
+                    filepath=res.filepath,
+                )
 
-        # When launching many tracks simultaneously, keep per-track fragment threads lean
-        # so total open sockets stay fast instead of thrashing SoundCloud CDN.
-        prev_frag_conc = self.config.fragment_concurrency
-        if workers > 12 and prev_frag_conc > 4:
-            self.config.fragment_concurrency = 4
+        def _flush_manifest() -> None:
+            if manifest is not None and manifest.tracks:
+                try:
+                    manifest.save()
+                except OSError:
+                    pass
 
         try:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                future_map = {
-                    pool.submit(self._download_single, t, is_playlist=True, is_recovery=False): t
-                    for t in targets
-                }
-                for fut in as_completed(future_map):
-                    target = future_map[fut]
-                    try:
-                        res = fut.result()
-                    except Exception as exc:
-                        res = TrackResult(
-                            target=target,
-                            status="failed",
-                            error=clean_error_message(str(exc)),
-                            error_kind="unknown",
-                        )
+            # Fast path: single track (or 1 missing track in a diff!)
+            if not is_playlist or len(targets) == 1:
+                res = self._download_single(targets[0], is_playlist=is_playlist, is_recovery=False)
+                summary.results.append(res)
+                if res.status == "done":
+                    summary.succeeded = 1
+                    _record_result(res)
+                elif res.status == "skipped":
+                    summary.skipped = 1
+                    _record_result(res)
+                else:
+                    summary.failed = 1
+                    summary.failed_items.append((targets[0].display_title, res.error))
+                    if self.display:
+                        self.display.finish_task(targets[0].task_id, "failed", title=targets[0].display_title, detail=res.error)
+                summary.elapsed = time.monotonic() - started_at
+                return summary
 
-                    if res.status == "done":
+            # Parallel pass for playlists / collections
+            deferred_for_recovery: list[TrackResult] = []
+            auto_parallel_cap = 64
+            if self.config.concurrency <= 0:
+                workers = max(1, min(len(targets), auto_parallel_cap))
+            else:
+                workers = max(1, min(self.config.concurrency, len(targets)))
+
+            # When launching many tracks simultaneously, keep per-track fragment threads lean
+            # so total open sockets stay fast instead of thrashing SoundCloud CDN.
+            prev_frag_conc = self.config.fragment_concurrency
+            if workers > 12 and prev_frag_conc > 4:
+                self.config.fragment_concurrency = 4
+
+            try:
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    future_map = {
+                        pool.submit(self._download_single, t, is_playlist=True, is_recovery=False): t
+                        for t in targets
+                    }
+                    for fut in as_completed(future_map):
+                        target = future_map[fut]
+                        try:
+                            res = fut.result()
+                        except Exception as exc:
+                            res = TrackResult(
+                                target=target,
+                                status="failed",
+                                error=clean_error_message(str(exc)),
+                                error_kind="unknown",
+                            )
+
+                        if res.status == "done":
+                            summary.succeeded += 1
+                            summary.results.append(res)
+                            _record_result(res)
+                        elif res.status == "skipped":
+                            summary.skipped += 1
+                            summary.results.append(res)
+                            _record_result(res)
+                        elif (
+                            self.config.recovery_pass
+                            and res.error_kind not in ("permanent", "cancelled")
+                            and not self._cancel.is_set()
+                        ):
+                            deferred_for_recovery.append(res)
+                            if self.display:
+                                self.display.finish_task(target.task_id, "deferred", title=target.display_title, detail=res.error)
+                        else:
+                            summary.failed += 1
+                            summary.results.append(res)
+                            summary.failed_items.append((target.display_title, res.error))
+                            if self.display:
+                                self.display.finish_task(target.task_id, "failed", title=target.display_title, detail=res.error)
+            finally:
+                self.config.fragment_concurrency = prev_frag_conc
+
+            # Gentle sequential Recovery Pass for stubborn tracks that failed during parallel pass
+            if deferred_for_recovery and not self._cancel.is_set():
+                if self.display:
+                    self.display.set_recovery_pass(True)
+                for prev_res in deferred_for_recovery:
+                    if self._cancel.is_set():
+                        summary.failed += 1
+                        summary.results.append(prev_res)
+                        summary.failed_items.append((prev_res.target.display_title, "cancelled"))
+                        continue
+                    rec_res = self._download_single(prev_res.target, is_playlist=True, is_recovery=True)
+                    summary.results.append(rec_res)
+                    if rec_res.status == "done":
                         summary.succeeded += 1
-                        summary.results.append(res)
-                    elif res.status == "skipped":
+                        summary.recovered += 1
+                        _record_result(rec_res)
+                    elif rec_res.status == "skipped":
                         summary.skipped += 1
-                        summary.results.append(res)
-                    elif (
-                        self.config.recovery_pass
-                        and res.error_kind not in ("permanent", "cancelled")
-                        and not self._cancel.is_set()
-                    ):
-                        deferred_for_recovery.append(res)
-                        if self.display:
-                            self.display.finish_task(target.task_id, "deferred", title=target.display_title, detail=res.error)
+                        _record_result(rec_res)
                     else:
                         summary.failed += 1
-                        summary.results.append(res)
-                        summary.failed_items.append((target.display_title, res.error))
+                        summary.failed_items.append((rec_res.target.display_title, rec_res.error))
                         if self.display:
-                            self.display.finish_task(target.task_id, "failed", title=target.display_title, detail=res.error)
+                            self.display.finish_task(prev_res.target.task_id, "failed", title=prev_res.target.display_title, detail=rec_res.error)
+                if self.display:
+                    self.display.set_recovery_pass(False)
+
+            summary.elapsed = time.monotonic() - started_at
+            return summary
         finally:
-            self.config.fragment_concurrency = prev_frag_conc
-
-        # Gentle sequential Recovery Pass for stubborn tracks that failed during parallel pass
-        if deferred_for_recovery and not self._cancel.is_set():
-            if self.display:
-                self.display.set_recovery_pass(True)
-            for prev_res in deferred_for_recovery:
-                if self._cancel.is_set():
-                    summary.failed += 1
-                    summary.results.append(prev_res)
-                    summary.failed_items.append((prev_res.target.display_title, "cancelled"))
-                    continue
-                rec_res = self._download_single(prev_res.target, is_playlist=True, is_recovery=True)
-                summary.results.append(rec_res)
-                if rec_res.status == "done":
-                    summary.succeeded += 1
-                    summary.recovered += 1
-                elif rec_res.status == "skipped":
-                    summary.skipped += 1
-                else:
-                    summary.failed += 1
-                    summary.failed_items.append((rec_res.target.display_title, rec_res.error))
-                    if self.display:
-                        self.display.finish_task(prev_res.target.task_id, "failed", title=prev_res.target.display_title, detail=rec_res.error)
-            if self.display:
-                self.display.set_recovery_pass(False)
-
-        summary.elapsed = time.monotonic() - started_at
-        return summary
+            self._playlist_folder_override = None
+            _flush_manifest()

@@ -90,6 +90,22 @@ FSCDL_AUTH_TOKEN=<YOUR_OAUTH_TOKEN> fscdl likes --limit 25
 fscdl get https://soundcloud.com/you/likes --token <YOUR_OAUTH_TOKEN>
 ```
 
+### Download only the difference of a playlist (fast sync)
+
+Every playlist download automatically saves a tiny `.fscdl-playlist.json` manifest (playlist URL, ID, title, and each track's ID/URL/filename) inside the playlist folder. Running `diff` checks your saved directory in parallel in milliseconds, skips tracks verified on disk (even if you renamed them with `--rename` or reordered the playlist!), and downloads only new or deleted tracks in parallel:
+
+```bash
+# Sync a playlist against your configured default_output
+fscdl diff https://soundcloud.com/artist/sets/album
+
+# Preview what's missing without downloading
+fscdl diff https://soundcloud.com/artist/sets/album --dry-run
+
+# Also works as a flag on `get` and `likes`
+fscdl likes --diff
+fscdl get https://soundcloud.com/artist/sets/album --diff -o ~/Music
+```
+
 ### Inspect metadata without downloading
 
 ```bash

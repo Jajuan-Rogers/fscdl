@@ -155,7 +155,7 @@ def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     def fake_probe(self, url: str):
         return {"id": "1", "title": "Old Name", "uploader": "Artist", "webpage_url": url}
 
-    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None):
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None, **kwargs):
         captured_stems.extend(t.custom_stem for t in targets)
         return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
 
@@ -223,7 +223,7 @@ def test_cli_likes_resolves_and_respects_limit(
             ],
         }
 
-    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None):
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None, **kwargs):
         seen_count.append(len(targets))
         return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
 
