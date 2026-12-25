@@ -7,11 +7,11 @@ import time
 from dataclasses import dataclass, field
 from typing import Literal
 
+from rich.bar import Bar
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
-from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 
@@ -32,8 +32,8 @@ TaskPhase = Literal[
 # Smooth braille spinner frames
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-# Signature fscdl palette for Rich's built-in ProgressBar (thick '━' track & vivid fills)
-_DOWNLOAD_COLOR = "rgb(249,38,114)"  # Rich's classic vivid magenta/pink bar
+# Signature fscdl palette for Rich's full-height block Bar ('█' + 1/8-cell edges on solid grey23 track)
+_DOWNLOAD_COLOR = "rgb(249,38,114)"
 _OVERALL_COLOR = "#00d7ff"
 _POST_COLOR = "#d580ff"
 _RECOVERY_COLOR = "#00e5ff"
@@ -57,28 +57,40 @@ def _build_bar(
     finished: bool = False,
     animation_time: float | None = None,
 ) -> Text:
-    """Render Rich's built-in chunky ProgressBar onto a single Text line of exact width."""
+    """Render Rich's full-height thick ``rich.bar.Bar`` onto a single Text line."""
     width = max(4, width)
     ratio = max(0.0, min(1.0, ratio))
-    pb = ProgressBar(
-        total=100.0,
-        completed=100.0 if finished else (ratio * 100.0),
+
+    if pulse:
+        # Smooth sliding full-height block window for indeterminate states
+        t = (animation_time if animation_time is not None else time.monotonic()) * 0.9
+        phase = abs((t % 2.0) - 1.0)  # triangle wave 0 -> 1 -> 0
+        span = 28.0
+        begin = phase * (100.0 - span)
+        end = begin + span
+        bar_color = pulse_style or complete_style
+    elif finished:
+        begin, end = 0.0, 100.0
+        bar_color = finished_style or _DONE_COLOR
+    else:
+        begin, end = 0.0, ratio * 100.0
+        bar_color = complete_style
+
+    rich_bar = Bar(
+        size=100.0,
+        begin=begin,
+        end=end,
         width=width,
-        pulse=pulse,
-        style=_TRACK_EMPTY_COLOR,
-        complete_style=complete_style,
-        finished_style=finished_style or _DONE_COLOR,
-        pulse_style=pulse_style or complete_style,
-        animation_time=animation_time,
+        color=bar_color,
+        bgcolor=_TRACK_EMPTY_COLOR,
     )
     bar = Text(no_wrap=True, overflow="ignore")
     opts = _BAR_CONSOLE.options.update_width(width)
-    for seg in pb.__rich_console__(_BAR_CONSOLE, opts):
-        if seg.text:
+    for seg in rich_bar.__rich_console__(_BAR_CONSOLE, opts):
+        if seg.text and seg.text != "\n":
             bar.append(seg.text, style=seg.style)
-    # Clamp strictly to requested width
     if cell_len(bar.plain) > width:
-        bar = Text(set_cell_size(bar.plain, width), style=complete_style, no_wrap=True, overflow="ignore")
+        bar = Text(set_cell_size(bar.plain, width), style=bar_color, no_wrap=True, overflow="ignore")
     return bar
 
 

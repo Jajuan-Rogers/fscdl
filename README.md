@@ -4,7 +4,7 @@
 
 ## Features
 
-- **Single-line Rich `Live` progress bars** — uses Rich's own chunky `ProgressBar` (up to 40 cells wide, `grey23` thick track, vibrant colors & animated pulse) kept strictly on one line using terminal cell-width clamping (even with long, emoji, or CJK track titles and narrow terminals).
+- **Single-line Rich `Live` progress bars** — uses Rich's full-height thick `rich.bar.Bar` (`█` blocks with 1/8-cell smooth edges over a solid `grey23` track) kept strictly on one line using terminal cell-width clamping (even with long, emoji, or CJK track titles and narrow terminals).
 - **Blazing fast** — flat playlist extraction starts downloading immediately, **all playlist songs download in parallel** by default (`concurrency: 0`, auto-capped safely at 64 workers on huge collections with shared HTTP 429 cooldown + recovery pass), concurrent HLS fragment downloads (`--fragments 8`), and 10 MB chunked transfers.
 - **Built to never drop a download**:
   - Smart error classification (`rate_limit`, `stale_url`, `transient`, `postprocess`, `format`, `permanent`)
