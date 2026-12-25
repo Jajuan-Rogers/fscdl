@@ -85,3 +85,85 @@ def test_cli_version(capsys) -> None:
         main(["--version"])
     assert exc.value.code == 0
     assert "fscdl" in capsys.readouterr().out
+
+
+def test_rename_targets_interactive_single_and_playlist() -> None:
+    from rich.console import Console
+
+    from fscdl.cli import rename_targets_interactive
+    from fscdl.engine import TrackTarget
+
+    console = Console(width=100, no_color=True)
+
+    # Single track rename (also strips typed extension)
+    single = [TrackTarget(task_id="1", url="https://soundcloud.com/a/b", title="Orig [123456]", uploader="Art")]
+    assert rename_targets_interactive(
+        single,
+        is_playlist=False,
+        collection_title="Orig",
+        console=console,
+        input_fn=lambda _p: "My Custom Title.m4a",
+    )
+    assert single[0].custom_stem == "My Custom Title"
+    assert single[0].title == "My Custom Title"
+    assert single[0].display_title == "My Custom Title"
+
+    # Playlist: rename track 1, keep track 2 (blank), stop remaining at track 3 ('q')
+    pl = [
+        TrackTarget(task_id="1", url="https://soundcloud.com/a/1", title="One", uploader="A", playlist_index=1, playlist_count=4),
+        TrackTarget(task_id="2", url="https://soundcloud.com/a/2", title="Two", uploader="A", playlist_index=2, playlist_count=4),
+        TrackTarget(task_id="3", url="https://soundcloud.com/a/3", title="Three", uploader="A", playlist_index=3, playlist_count=4),
+        TrackTarget(task_id="4", url="https://soundcloud.com/a/4", title="Four", uploader="A", playlist_index=4, playlist_count=4),
+    ]
+    answers = iter(["Renamed One", "", "q"])
+    assert rename_targets_interactive(
+        pl,
+        is_playlist=True,
+        collection_title="My Set",
+        console=console,
+        input_fn=lambda _p: next(answers),
+    )
+    assert pl[0].custom_stem == "Renamed One"
+    assert pl[1].custom_stem is None
+    assert pl[2].custom_stem is None
+    assert pl[3].custom_stem is None
+
+    # Cancelled via KeyboardInterrupt
+    def _raise_int(_p: str) -> str:
+        raise KeyboardInterrupt
+
+    assert not rename_targets_interactive(
+        [TrackTarget(task_id="x", url="u", title="T")],
+        is_playlist=False,
+        collection_title="T",
+        console=console,
+        input_fn=_raise_int,
+    )
+
+
+def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fscdl import cli
+    from fscdl.engine import RunSummary
+
+    cfg_path = tmp_path / "fscdl.json"
+    monkeypatch.setenv("FSCDL_CONFIG", str(cfg_path))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    captured_stems: list[str | None] = []
+
+    def fake_probe(self, url: str):
+        return {"id": "1", "title": "Old Name", "uploader": "Artist", "webpage_url": url}
+
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None):
+        captured_stems.extend(t.custom_stem for t in targets)
+        return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
+
+    monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe)
+    monkeypatch.setattr(cli.DownloadEngine, "download_targets", fake_dl_targets)
+    monkeypatch.setattr("builtins.input", lambda _p="": "Fresh Track Name")
+    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+
+    assert main(["get", "https://soundcloud.com/artist/old", "-o", str(out_dir), "--rename"]) == 0
+    assert captured_stems == ["Fresh Track Name"]
+

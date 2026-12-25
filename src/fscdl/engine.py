@@ -72,6 +72,7 @@ class TrackTarget:
     playlist_count: int | None = None
     entry_id: str | None = None
     extractor: str = ""
+    custom_stem: str | None = None
 
     @property
     def archive_key(self) -> str | None:
@@ -82,6 +83,8 @@ class TrackTarget:
 
     @property
     def display_title(self) -> str:
+        if self.custom_stem:
+            return self.custom_stem
         clean_title = strip_bracketed_numbers(self.title or "")
         if self.uploader and clean_title and self.uploader.lower() not in clean_title.lower():
             return f"{self.uploader} - {clean_title}"
@@ -536,8 +539,16 @@ class DownloadEngine:
         return self.output_dir
 
     def _build_outtmpl(self, target: TrackTarget, target_dir: Path, is_playlist: bool) -> str:
+        if target.custom_stem:
+            safe_stem = sanitize_filename(target.custom_stem, fallback="track").replace("%", "%%")
+            if is_playlist and self.config.playlist_subfolder and target.playlist_index is not None:
+                digits = max(2, len(str(target.playlist_count or 99)))
+                return str(target_dir / f"{target.playlist_index:0{digits}d} - {safe_stem}.%(ext)s")
+            return str(target_dir / f"{safe_stem}.%(ext)s")
+
         if not is_playlist and self.custom_stem:
-            return str(target_dir / f"{self.custom_stem}.%(ext)s")
+            safe_stem = self.custom_stem.replace("%", "%%")
+            return str(target_dir / f"{safe_stem}.%(ext)s")
 
         base_tmpl = self.config.filename_template or "%(uploader)s - %(title)s.%(ext)s"
         if is_playlist and self.config.playlist_subfolder and target.playlist_index is not None:
@@ -586,9 +597,14 @@ class DownloadEngine:
             return TrackResult(target=target, status="skipped", error="in archive")
 
         # Fast path: exact custom output file already exists
-        if not is_playlist and self.custom_stem and self.config.skip_existing and not self.config.overwrite:
+        active_stem = target.custom_stem or (self.custom_stem if not is_playlist else None)
+        if active_stem and self.config.skip_existing and not self.config.overwrite:
+            expected_stem = sanitize_filename(active_stem, fallback="track")
+            if target.custom_stem and is_playlist and self.config.playlist_subfolder and target.playlist_index is not None:
+                digits = max(2, len(str(target.playlist_count or 99)))
+                expected_stem = f"{target.playlist_index:0{digits}d} - {expected_stem}"
             expected_ext = self.config.audio_format if self.config.audio_format != "best" else None
-            existing = _find_existing_file(target_dir, self.custom_stem, expected_ext=expected_ext)
+            existing = _find_existing_file(target_dir, expected_stem, expected_ext=expected_ext)
             if existing is not None:
                 if self.display:
                     self.display.finish_task(target.task_id, "skipped", title=title, detail="exists")
@@ -726,10 +742,12 @@ class DownloadEngine:
                 if isinstance(info, dict):
                     real_title = info.get("title")
                     real_uploader = info.get("uploader") or info.get("channel") or target.uploader
-                    if real_title:
+                    if real_title and not target.custom_stem:
                         target.title = real_title
                         target.uploader = real_uploader
                         title = target.display_title
+                    elif real_uploader and not target.uploader:
+                        target.uploader = real_uploader
                     if info.get("id") and not target.entry_id:
                         target.entry_id = str(info["id"])
                     if info.get("extractor_key"):
@@ -940,9 +958,33 @@ class DownloadEngine:
         if self.display:
             self.display.clear_task("probe")
         collection_title, targets, is_playlist = self._build_targets(url, info)
-        summary.is_playlist = is_playlist
-        summary.collection_title = collection_title
-        summary.collection_artwork_url = extract_artwork_url(info)
+        return self.download_targets(
+            collection_title,
+            targets,
+            is_playlist=is_playlist,
+            collection_artwork_url=extract_artwork_url(info),
+            started_at=started_at,
+        )
+
+    def download_targets(
+        self,
+        collection_title: str,
+        targets: list[TrackTarget],
+        *,
+        is_playlist: bool,
+        collection_artwork_url: str | None = None,
+        started_at: float | None = None,
+    ) -> RunSummary:
+        """Download already-probed TrackTarget entries (used by both download_url and --rename)."""
+        if started_at is None:
+            started_at = time.monotonic()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        summary = RunSummary(
+            output_dir=self.output_dir,
+            is_playlist=is_playlist,
+            collection_title=collection_title,
+            collection_artwork_url=collection_artwork_url,
+        )
         if not targets:
             summary.elapsed = time.monotonic() - started_at
             return summary

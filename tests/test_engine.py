@@ -396,4 +396,37 @@ def test_all_playlist_tracks_download_in_parallel(tmp_path: Path) -> None:
     assert summary.failed == 0
 
 
+def test_custom_stem_overrides_outtmpl_and_preserves_title(tmp_path: Path) -> None:
+    from fscdl.engine import TrackTarget
+
+    seen_outtmpls: list[str] = []
+    out_file = tmp_path / "My 100% Pure Track.m4a"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        seen_outtmpls.append(opts["outtmpl"]["default"])
+        out_file.write_bytes(b"m4a" * 600)
+        return {"id": "55", "title": "Original Server Title", "uploader": "DJ", "filepath": str(out_file)}
+
+    target = TrackTarget(
+        task_id="55",
+        url="https://soundcloud.com/dj/orig",
+        title="My 100% Pure Track",
+        uploader="DJ",
+        custom_stem="My 100% Pure Track",
+    )
+    cfg = Config(embed_metadata=False, embed_thumbnail=False)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+    )
+    summary = engine.download_targets("My 100% Pure Track", [target], is_playlist=False)
+    assert summary.succeeded == 1
+    assert seen_outtmpls[0].endswith("My 100%% Pure Track.%(ext)s")
+    assert summary.results[0].target.title == "My 100% Pure Track"
+    assert summary.results[0].target.display_title == "My 100% Pure Track"
+
+
+
 
