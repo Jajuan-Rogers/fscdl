@@ -1,0 +1,1042 @@
+"""Fast, ultra-robust yt-dlp download engine with retries, format fallback, and recovery pass."""
+
+from __future__ import annotations
+
+import math
+import random
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from fscdl.artwork import extract_artwork_url
+from fscdl.config import Config
+from fscdl.ui import DownloadDisplay
+from fscdl.utils import (
+    AUDIO_EXTENSIONS,
+    classify_error,
+    clean_error_message,
+    is_ffmpeg_available,
+    normalize_url,
+    parse_rate_limit,
+    sanitize_filename,
+    strip_bracketed_numbers,
+)
+
+# Format selector cascade: fastest/highest-quality first -> safest universal fallbacks last.
+_BEST_AUDIO_PRIMARY = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp3]/bestaudio/best"
+_M4A_PRIMARY = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp4]/hls_aac_160/hls_aac_96/bestaudio/best"
+_PROGRESSIVE_AAC_FALLBACK = "hls_aac_160/hls_aac_96/bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best"
+_PROGRESSIVE_MP3_FALLBACK = (
+    "http_mp3_128/hls_mp3_128/http_mp3_1_0/hls_mp3_1_0/"
+    "http_opus_64/hls_opus_64/bestaudio/best"
+)
+
+# Errors that indicate resuming a corrupt partial file might fail forever.
+_BAD_PART_TOKENS = ("moov atom not found", "invalid data", "content too short", "corrupt")
+
+
+@dataclass(frozen=True)
+class DownloadStrategy:
+    """Single download configuration step in the resilience fallback cascade."""
+
+    name: str
+    fmt: str | None
+    convert_format: str | None
+    embed_metadata: bool
+    embed_thumbnail: bool
+    hls_prefer_native: bool = True
+
+    def signature(self) -> tuple[Any, ...]:
+        return (
+            self.fmt,
+            self.convert_format,
+            self.embed_metadata,
+            self.embed_thumbnail,
+            self.hls_prefer_native,
+        )
+
+
+@dataclass
+class TrackTarget:
+    """A resolved track entry ready to be downloaded."""
+
+    task_id: str
+    url: str
+    title: str
+    uploader: str = ""
+    playlist_index: int | None = None
+    playlist_title: str | None = None
+    playlist_count: int | None = None
+    entry_id: str | None = None
+    extractor: str = ""
+
+    @property
+    def archive_key(self) -> str | None:
+        if not self.entry_id:
+            return None
+        prefix = (self.extractor or "soundcloud").lower().split(":")[0]
+        return f"{prefix} {self.entry_id}"
+
+    @property
+    def display_title(self) -> str:
+        clean_title = strip_bracketed_numbers(self.title or "")
+        if self.uploader and clean_title and self.uploader.lower() not in clean_title.lower():
+            return f"{self.uploader} - {clean_title}"
+        return clean_title or self.url
+
+
+@dataclass
+class TrackResult:
+    """Outcome of attempting to download a single track."""
+
+    target: TrackTarget
+    status: str  # "done" | "skipped" | "failed"
+    filepath: str | None = None
+    error: str = ""
+    error_kind: str = ""
+    strategy_used: str = ""
+    attempts: int = 0
+    recovered: bool = False
+    artwork_url: str | None = None
+    duration: float | int | None = None
+
+
+@dataclass
+class RunSummary:
+    """Aggregate summary for an entire download invocation."""
+
+    output_dir: Path
+    succeeded: int = 0
+    skipped: int = 0
+    failed: int = 0
+    recovered: int = 0
+    elapsed: float = 0.0
+    results: list[TrackResult] = field(default_factory=list)
+    failed_items: list[tuple[str, str]] = field(default_factory=list)
+    is_playlist: bool = False
+    collection_title: str = ""
+    collection_artwork_url: str | None = None
+
+    @property
+    def exit_code(self) -> int:
+        return 0 if self.failed == 0 else 1
+
+
+class _QuietLogger:
+    """Captures yt-dlp log output without leaking text onto the Rich Live terminal."""
+
+    def __init__(self) -> None:
+        self.last_error: str = ""
+        self.warnings: list[str] = []
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        self.warnings.append(msg)
+
+    def error(self, msg: str) -> None:
+        self.last_error = msg
+
+
+def build_strategies(
+    *,
+    requested_format: str,
+    embed_metadata: bool,
+    embed_thumbnail: bool,
+    ffmpeg_available: bool,
+    start_with_fallback: bool = False,
+) -> list[DownloadStrategy]:
+    """Construct a deduplicated fallback cascade from best quality to safest stream."""
+    fmt_choice = (requested_format or "best").lower().lstrip(".")
+    convert_target = fmt_choice if (fmt_choice != "best" and ffmpeg_available) else None
+
+    if fmt_choice == "best":
+        primary_fmt = _BEST_AUDIO_PRIMARY
+    elif fmt_choice in ("m4a", "aac"):
+        primary_fmt = _M4A_PRIMARY
+    else:
+        primary_fmt = f"bestaudio[ext={fmt_choice}]/bestaudio/best"
+
+    want_meta = embed_metadata and ffmpeg_available
+    want_thumb = embed_thumbnail and ffmpeg_available
+
+    raw_candidates: list[DownloadStrategy] = [
+        DownloadStrategy(
+            name="primary",
+            fmt=primary_fmt,
+            convert_format=convert_target,
+            embed_metadata=want_meta,
+            embed_thumbnail=want_thumb,
+            hls_prefer_native=True,
+        ),
+        DownloadStrategy(
+            name="no_thumb",
+            fmt=primary_fmt,
+            convert_format=convert_target,
+            embed_metadata=want_meta,
+            embed_thumbnail=False,
+            hls_prefer_native=True,
+        ),
+        DownloadStrategy(
+            name="raw_audio",
+            fmt=primary_fmt,
+            convert_format=None,
+            embed_metadata=False,
+            embed_thumbnail=False,
+            hls_prefer_native=True,
+        ),
+    ]
+    if fmt_choice in ("m4a", "aac"):
+        raw_candidates.append(
+            DownloadStrategy(
+                name="hls_aac",
+                fmt=_PROGRESSIVE_AAC_FALLBACK,
+                convert_format=convert_target,
+                embed_metadata=False,
+                embed_thumbnail=False,
+                hls_prefer_native=True,
+            )
+        )
+    raw_candidates.extend(
+        [
+            DownloadStrategy(
+                name="progressive_mp3",
+                fmt=_PROGRESSIVE_MP3_FALLBACK,
+                convert_format=None,
+                embed_metadata=False,
+                embed_thumbnail=False,
+                hls_prefer_native=True,
+            ),
+            DownloadStrategy(
+                name="any_format",
+                fmt=None,
+                convert_format=None,
+                embed_metadata=False,
+                embed_thumbnail=False,
+                hls_prefer_native=False,
+            ),
+        ]
+    )
+
+    deduped: list[DownloadStrategy] = []
+    seen: set[tuple[Any, ...]] = set()
+    for strat in raw_candidates:
+        sig = strat.signature()
+        if sig in seen:
+            continue
+        seen.add(sig)
+        deduped.append(strat)
+
+    if start_with_fallback and len(deduped) > 1:
+        # On recovery pass, try safer raw/progressive streams first if primary was already tried.
+        return deduped[1:] + deduped[:1]
+    return deduped
+
+
+def _default_ydl_factory(opts: dict[str, Any]) -> Any:
+    """Lazily import yt-dlp so CLI startup for config/help stays instant."""
+    import yt_dlp
+
+    return yt_dlp.YoutubeDL(opts)
+
+
+def _find_existing_file(
+    directory: Path,
+    stem: str,
+    expected_ext: str | None = None,
+) -> Path | None:
+    """Return an existing non-empty audio file matching ``stem`` in ``directory``.
+
+    When ``expected_ext`` is given (e.g. ``'m4a'``), only matches that exact
+    extension so requesting ``song.m4a`` does not falsely skip when only
+    ``song.mp3`` exists.
+    """
+    exts = (f".{expected_ext.lower().lstrip('.')}",) if expected_ext else tuple(AUDIO_EXTENSIONS)
+    for ext in exts:
+        candidate = directory / f"{stem}{ext}"
+        try:
+            if candidate.exists() and candidate.stat().st_size > 1024:
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _clean_downloaded_filename(path_str: str, *, overwrite: bool = False) -> str:
+    """Rename a downloaded file to strip random bracketed numbers (e.g. ``[1234567890]``)."""
+    try:
+        src = Path(path_str)
+        if not src.exists() or not src.is_file():
+            return path_str
+        cleaned_name = strip_bracketed_numbers(src.name)
+        if cleaned_name == src.name:
+            return path_str
+        dst = src.with_name(cleaned_name)
+        if dst.exists() and dst != src and not overwrite:
+            return path_str
+        src.replace(dst)
+        return str(dst)
+    except OSError:
+        return path_str
+
+
+def _is_non_empty_file(path_str: str | None) -> bool:
+    if not path_str:
+        return False
+    try:
+        p = Path(path_str)
+        return p.exists() and p.is_file() and p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def _cleanup_corrupt_partials(paths: list[str]) -> None:
+    for raw in paths:
+        if not raw:
+            continue
+        for candidate in (Path(raw), Path(f"{raw}.part"), Path(f"{raw}.ytdl")):
+            try:
+                if candidate.exists() and candidate.suffix in (".part", ".ytdl"):
+                    candidate.unlink(missing_ok=True)
+                elif candidate.exists() and candidate.stat().st_size == 0:
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _salvage_audio_file(directory: Path, recorded_paths: list[str], started_at: float) -> Path | None:
+    """If postprocessing failed after audio finished downloading, find the saved audio file."""
+    for raw in reversed(recorded_paths):
+        p = Path(raw)
+        if p.exists() and p.is_file() and p.suffix.lower() in AUDIO_EXTENSIONS and p.stat().st_size > 1024:
+            return p
+        # Check same stem with any audio extension
+        if p.parent.exists():
+            hit = _find_existing_file(p.parent, p.stem)
+            if hit is not None:
+                return hit
+
+    # Last resort: any newly created audio file in directory matching start window
+    try:
+        for child in directory.iterdir():
+            if (
+                child.is_file()
+                and child.suffix.lower() in AUDIO_EXTENSIONS
+                and child.stat().st_size > 1024
+                and child.stat().st_mtime >= started_at - 1.0
+            ):
+                return child
+    except OSError:
+        pass
+    return None
+
+
+class DownloadArchive:
+    """Thread-safe download archive backed by a plain text file compatible with yt-dlp."""
+
+    def __init__(self, path: Path, enabled: bool) -> None:
+        self.path = path
+        self.enabled = enabled
+        self._lock = threading.Lock()
+        self._entries: set[str] = set()
+        if enabled and path.exists():
+            try:
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if stripped:
+                        self._entries.add(stripped)
+            except OSError:
+                pass
+
+    def contains(self, key: str | None) -> bool:
+        if not self.enabled or not key:
+            return False
+        with self._lock:
+            return key in self._entries
+
+    def add(self, key: str | None) -> None:
+        if not self.enabled or not key:
+            return
+        with self._lock:
+            if key in self._entries:
+                return
+            self._entries.add(key)
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(f"{key}\n")
+            except OSError:
+                pass
+
+
+class DownloadEngine:
+    """Concurrent, fault-tolerant SoundCloud downloader built on yt-dlp."""
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        output_dir: Path,
+        custom_stem: str | None = None,
+        display: DownloadDisplay | None = None,
+        ydl_factory: Callable[[dict[str, Any]], Any] | None = None,
+        ffmpeg_available: bool | None = None,
+        dry_run: bool = False,
+        base_backoff: float = 1.0,
+        max_backoff: float = 20.0,
+    ) -> None:
+        self.config = config
+        self.output_dir = output_dir
+        self.custom_stem = custom_stem
+        self.display = display
+        self._ydl_factory = ydl_factory or _default_ydl_factory
+        self.ffmpeg_available = is_ffmpeg_available() if ffmpeg_available is None else ffmpeg_available
+        self.dry_run = dry_run
+        self.base_backoff = base_backoff
+        self.max_backoff = max_backoff
+
+        self.archive = DownloadArchive(config.resolved_archive_path(), enabled=config.use_archive)
+        self._cancel = threading.Event()
+        self._cooldown_lock = threading.Lock()
+        self._cooldown_until = 0.0
+        self._has_cookies = bool(config.cookies_file or config.cookies_from_browser)
+        self._warned_no_ffmpeg = False
+
+    def cancel(self) -> None:
+        """Signal all active workers to stop gracefully."""
+        self._cancel.set()
+
+    def _wait_cooldown(self) -> None:
+        while not self._cancel.is_set():
+            with self._cooldown_lock:
+                wait = self._cooldown_until - time.monotonic()
+            if wait <= 0:
+                return
+            self._cancel.wait(timeout=min(wait, 0.5))
+
+    def _trigger_cooldown(self, seconds: float) -> None:
+        with self._cooldown_lock:
+            target = time.monotonic() + seconds
+            if target > self._cooldown_until:
+                self._cooldown_until = target
+
+    def _sleep(self, seconds: float) -> bool:
+        """Interruptible sleep; returns True if cancelled."""
+        if seconds <= 0:
+            return self._cancel.is_set()
+        return self._cancel.wait(timeout=seconds)
+
+    def _base_ydl_opts(self, logger: _QuietLogger) -> dict[str, Any]:
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "no_warnings": True,
+            "noprogress": True,
+            "logger": logger,
+            "socket_timeout": self.config.socket_timeout,
+            "retries": 3,
+            "fragment_retries": 5,
+            "file_access_retries": 3,
+            "extractor_retries": 3,
+            "concurrent_fragment_downloads": self.config.fragment_concurrency,
+            "http_chunk_size": 10 * 1024 * 1024,  # 10 MB chunks for fast progressive downloads
+            "continuedl": True,
+            "part": True,
+            "nopart": False,
+            "windowsfilenames": True,
+            "trim_file_name": 180,
+            "ignoreerrors": False,
+            "noplaylist": False,
+            "geo_bypass": True,
+            "source_address": None,
+            "nocolor": True,
+        }
+        if self.config.cookies_file:
+            opts["cookiefile"] = self.config.cookies_file
+        if self.config.cookies_from_browser:
+            opts["cookiesfrombrowser"] = (self.config.cookies_from_browser,)
+        rate = parse_rate_limit(self.config.rate_limit)
+        if rate:
+            opts["ratelimit"] = rate
+        return opts
+
+    def probe(self, url: str) -> dict[str, Any]:
+        """Extract metadata rapidly using flat playlist resolution."""
+        clean_url = normalize_url(url)
+        logger = _QuietLogger()
+        opts = self._base_ydl_opts(logger)
+        opts.update(
+            {
+                "extract_flat": "in_playlist",
+                "skip_download": True,
+                "ignoreerrors": True,
+            }
+        )
+        with self._ydl_factory(opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
+        if not info:
+            msg = clean_error_message(logger.last_error or "Could not extract metadata for URL")
+            raise RuntimeError(msg)
+        return info
+
+    def _build_targets(self, url: str, info: dict[str, Any]) -> tuple[str, list[TrackTarget], bool]:
+        """Convert yt-dlp info dict into a list of TrackTarget objects."""
+        is_playlist = info.get("_type") in ("playlist", "multi_video") or (
+            isinstance(info.get("entries"), list)
+        )
+        if not is_playlist:
+            title = info.get("title") or "track"
+            uploader = info.get("uploader") or info.get("channel") or ""
+            target = TrackTarget(
+                task_id=str(info.get("id") or "single"),
+                url=normalize_url(info.get("webpage_url") or url),
+                title=title,
+                uploader=uploader,
+                entry_id=str(info.get("id")) if info.get("id") is not None else None,
+                extractor=str(info.get("extractor_key") or info.get("extractor") or "soundcloud"),
+            )
+            return target.display_title, [target], False
+
+        playlist_title = info.get("title") or "Playlist"
+        raw_entries = [e for e in (info.get("entries") or []) if e]
+        total = len(raw_entries)
+        targets: list[TrackTarget] = []
+
+        for idx, entry in enumerate(raw_entries, start=1):
+            entry_url = entry.get("webpage_url") or entry.get("url") or ""
+            if not entry_url:
+                continue
+            entry_url = normalize_url(entry_url)
+            entry_id = str(entry.get("id")) if entry.get("id") is not None else None
+            targets.append(
+                TrackTarget(
+                    task_id=f"{idx}-{entry_id or idx}",
+                    url=entry_url,
+                    title=entry.get("title") or f"Track {idx}",
+                    uploader=entry.get("uploader") or entry.get("channel") or "",
+                    playlist_index=idx,
+                    playlist_title=playlist_title,
+                    playlist_count=total,
+                    entry_id=entry_id,
+                    extractor=str(entry.get("ie_key") or entry.get("extractor_key") or info.get("extractor_key") or "soundcloud"),
+                )
+            )
+
+        return playlist_title, targets, True
+
+    def _target_output_dir(self, target: TrackTarget, is_playlist: bool) -> Path:
+        if is_playlist and self.config.playlist_subfolder and target.playlist_title:
+            return self.output_dir / sanitize_filename(target.playlist_title, fallback="playlist")
+        return self.output_dir
+
+    def _build_outtmpl(self, target: TrackTarget, target_dir: Path, is_playlist: bool) -> str:
+        if not is_playlist and self.custom_stem:
+            return str(target_dir / f"{self.custom_stem}.%(ext)s")
+
+        base_tmpl = self.config.filename_template or "%(uploader)s - %(title)s.%(ext)s"
+        if is_playlist and self.config.playlist_subfolder and target.playlist_index is not None:
+            digits = max(2, len(str(target.playlist_count or 99)))
+            if "%(playlist_index" not in base_tmpl:
+                return str(target_dir / f"{target.playlist_index:0{digits}d} - {base_tmpl}")
+        return str(target_dir / base_tmpl)
+
+    def _build_postprocessors(self, strategy: DownloadStrategy) -> list[dict[str, Any]]:
+        pps: list[dict[str, Any]] = []
+        if strategy.convert_format:
+            pps.append(
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": strategy.convert_format,
+                    "preferredquality": self.config.audio_quality or "0",
+                    "nopostoverwrites": not self.config.overwrite,
+                }
+            )
+        if strategy.embed_metadata:
+            pps.append({"key": "FFmpegMetadata", "add_metadata": True})
+        if strategy.embed_thumbnail:
+            # Convert webp/unsupported artwork to JPG first so .m4a/.mp4 cover embedding succeeds.
+            pps.append({"key": "FFmpegThumbnailsConvertor", "format": "jpg"})
+            pps.append({"key": "EmbedThumbnail", "already_have_thumbnail": False})
+        return pps
+
+    def _download_single(
+        self,
+        target: TrackTarget,
+        *,
+        is_playlist: bool,
+        is_recovery: bool = False,
+    ) -> TrackResult:
+        target_dir = self._target_output_dir(target, is_playlist)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        title = target.display_title
+
+        if self.display:
+            self.display.register_task(target.task_id, title, is_recovery=is_recovery)
+
+        # Fast path: archive hit
+        if not self.config.overwrite and self.archive.contains(target.archive_key):
+            if self.display:
+                self.display.finish_task(target.task_id, "skipped", title=title, detail="archived")
+            return TrackResult(target=target, status="skipped", error="in archive")
+
+        # Fast path: exact custom output file already exists
+        if not is_playlist and self.custom_stem and self.config.skip_existing and not self.config.overwrite:
+            expected_ext = self.config.audio_format if self.config.audio_format != "best" else None
+            existing = _find_existing_file(target_dir, self.custom_stem, expected_ext=expected_ext)
+            if existing is not None:
+                if self.display:
+                    self.display.finish_task(target.task_id, "skipped", title=title, detail="exists")
+                return TrackResult(target=target, status="skipped", filepath=str(existing))
+
+        if self.dry_run:
+            if self.display:
+                self.display.finish_task(target.task_id, "skipped", title=title, detail="dry-run")
+            return TrackResult(target=target, status="skipped", error="dry-run")
+
+        strategies = build_strategies(
+            requested_format=self.config.audio_format,
+            embed_metadata=self.config.embed_metadata,
+            embed_thumbnail=self.config.embed_thumbnail,
+            ffmpeg_available=self.ffmpeg_available,
+            start_with_fallback=is_recovery,
+        )
+
+        max_retries = max(1, self.config.retries + (2 if is_recovery else 0))
+        outtmpl = self._build_outtmpl(target, target_dir, is_playlist)
+
+        strat_idx = 0
+        retries_on_current = 0
+        total_attempts = 0
+        last_error = ""
+        last_kind = "unknown"
+        recorded_paths: list[str] = []
+        started_at = time.monotonic()
+
+        while strat_idx < len(strategies):
+            if self._cancel.is_set():
+                return TrackResult(
+                    target=target,
+                    status="failed",
+                    error="cancelled",
+                    error_kind="cancelled",
+                    attempts=total_attempts,
+                )
+
+            self._wait_cooldown()
+            strategy = strategies[strat_idx]
+            total_attempts += 1
+            logger = _QuietLogger()
+            skipped_by_ytdlp = False
+            attempt_paths: list[str] = []
+
+            if self.display:
+                self.display.update_task(
+                    target.task_id,
+                    title=title,
+                    phase="recovering" if is_recovery else "extracting",
+                    attempt=total_attempts,
+                    strategy=strategy.name,
+                    status_note="",
+                )
+
+            def _progress_hook(d: dict[str, Any]) -> None:
+                status = d.get("status")
+                filename = d.get("filename")
+                if filename:
+                    attempt_paths.append(filename)
+                    recorded_paths.append(filename)
+
+                if status == "downloading":
+                    downloaded = int(d.get("downloaded_bytes") or 0)
+                    total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                    if not total:
+                        frag_idx = d.get("fragment_index")
+                        frag_cnt = d.get("fragment_count")
+                        if frag_idx and frag_cnt and frag_cnt > 0:
+                            # Smooth HLS progress estimation when byte length is unknown
+                            total = max(downloaded, int(downloaded * (frag_cnt / max(1, frag_idx))))
+                    speed = d.get("speed")
+                    eta = d.get("eta")
+                    if self.display:
+                        self.display.update_task(
+                            target.task_id,
+                            phase="recovering" if is_recovery else "downloading",
+                            downloaded=downloaded,
+                            total=int(total) if total else None,
+                            speed=float(speed) if speed is not None else None,
+                            eta=float(eta) if eta is not None else None,
+                            strategy=strategy.name,
+                        )
+                elif status == "finished":
+                    total = int(d.get("total_bytes") or d.get("downloaded_bytes") or 0)
+                    if self.display:
+                        self.display.update_task(
+                            target.task_id,
+                            phase="postprocessing" if (strategy.convert_format or strategy.embed_metadata or strategy.embed_thumbnail) else "downloading",
+                            downloaded=total,
+                            total=total or None,
+                            status_note="saving" if not (strategy.convert_format or strategy.embed_metadata or strategy.embed_thumbnail) else "tagging",
+                        )
+
+            def _pp_hook(d: dict[str, Any]) -> None:
+                pp_name = str(d.get("postprocessor") or "")
+                info_dict = d.get("info_dict") or {}
+                fp = info_dict.get("filepath") or info_dict.get("_filename")
+                if fp:
+                    attempt_paths.append(fp)
+                    recorded_paths.append(fp)
+                if d.get("status") in ("started", "processing") and self.display:
+                    label = "converting" if "ExtractAudio" in pp_name else ("artwork" if "Thumbnail" in pp_name else "tagging")
+                    self.display.update_task(
+                        target.task_id,
+                        phase="postprocessing",
+                        status_note=label,
+                    )
+
+            opts = self._base_ydl_opts(logger)
+            opts.update(
+                {
+                    "outtmpl": {"default": outtmpl},
+                    "progress_hooks": [_progress_hook],
+                    "postprocessor_hooks": [_pp_hook],
+                    "nooverwrites": self.config.skip_existing and not self.config.overwrite,
+                    "overwrites": self.config.overwrite,
+                    "writethumbnail": strategy.embed_thumbnail,
+                    "hls_prefer_native": strategy.hls_prefer_native,
+                    "postprocessors": self._build_postprocessors(strategy),
+                    "noplaylist": True,
+                }
+            )
+            if strategy.fmt is not None:
+                opts["format"] = strategy.fmt
+
+            try:
+                with self._ydl_factory(opts) as ydl:
+                    info = ydl.extract_info(target.url, download=True)
+
+                # Refresh title/archive key/artwork metadata if flat entry was minimal
+                artwork_url: str | None = None
+                duration: float | int | None = None
+                if isinstance(info, dict):
+                    real_title = info.get("title")
+                    real_uploader = info.get("uploader") or info.get("channel") or target.uploader
+                    if real_title:
+                        target.title = real_title
+                        target.uploader = real_uploader
+                        title = target.display_title
+                    if info.get("id") and not target.entry_id:
+                        target.entry_id = str(info["id"])
+                    if info.get("extractor_key"):
+                        target.extractor = str(info["extractor_key"])
+                    artwork_url = extract_artwork_url(info)
+                    duration = info.get("duration")
+
+                    # Extract resolved filepath(s)
+                    for req in info.get("requested_downloads") or []:
+                        fp = req.get("filepath") or req.get("_filename")
+                        if fp:
+                            attempt_paths.append(fp)
+                            recorded_paths.append(fp)
+                    fp_top = info.get("filepath") or info.get("_filename")
+                    if fp_top:
+                        attempt_paths.append(fp_top)
+                        recorded_paths.append(fp_top)
+                    elif hasattr(ydl, "prepare_filename"):
+                        try:
+                            prepared = ydl.prepare_filename(info)
+                            if prepared:
+                                attempt_paths.append(prepared)
+                                recorded_paths.append(prepared)
+                        except Exception:
+                            pass
+
+                    # If no progress events fired and file already existed -> skipped
+                    if not attempt_paths and self.config.skip_existing and not self.config.overwrite:
+                        skipped_by_ytdlp = True
+
+                # Verify final file actually exists and is non-empty
+                final_path = next((p for p in reversed(attempt_paths) if _is_non_empty_file(p)), None)
+                if final_path is None:
+                    salvaged = _salvage_audio_file(target_dir, recorded_paths, started_at)
+                    if salvaged is not None:
+                        final_path = str(salvaged)
+
+                if final_path is not None:
+                    final_path = _clean_downloaded_filename(final_path, overwrite=self.config.overwrite)
+                    self.archive.add(target.archive_key)
+                    status = "skipped" if skipped_by_ytdlp else "done"
+                    if self.display:
+                        self.display.finish_task(
+                            target.task_id,
+                            status,
+                            title=title,
+                            detail=strategy.name if strategy.name != "primary" else "",
+                            recovered=is_recovery and status == "done",
+                        )
+                    return TrackResult(
+                        target=target,
+                        status=status,
+                        filepath=final_path,
+                        strategy_used=strategy.name,
+                        attempts=total_attempts,
+                        recovered=is_recovery and status == "done",
+                        artwork_url=artwork_url,
+                        duration=duration,
+                    )
+
+                if skipped_by_ytdlp:
+                    if self.display:
+                        self.display.finish_task(target.task_id, "skipped", title=title, detail="exists")
+                    return TrackResult(
+                        target=target,
+                        status="skipped",
+                        attempts=total_attempts,
+                        artwork_url=artwork_url,
+                        duration=duration,
+                    )
+
+                # yt-dlp returned without raising, yet no non-empty file exists -> retry/fallback!
+                raise RuntimeError("Download finished without producing a non-empty audio file")
+
+            except Exception as exc:
+                raw_msg = logger.last_error or str(exc)
+                last_error = clean_error_message(raw_msg)
+                last_kind = classify_error(raw_msg, has_cookies=self._has_cookies)
+
+                # If postprocessing failed AFTER the audio file was already downloaded, salvage it immediately!
+                if last_kind == "postprocess":
+                    salvaged = _salvage_audio_file(target_dir, recorded_paths, started_at)
+                    if salvaged is not None:
+                        clean_salvaged = _clean_downloaded_filename(str(salvaged), overwrite=self.config.overwrite)
+                        self.archive.add(target.archive_key)
+                        if self.display:
+                            self.display.finish_task(
+                                target.task_id,
+                                "done",
+                                title=title,
+                                detail="saved without extra tags",
+                                recovered=is_recovery,
+                            )
+                        return TrackResult(
+                            target=target,
+                            status="done",
+                            filepath=clean_salvaged,
+                            strategy_used=f"{strategy.name}+salvaged",
+                            attempts=total_attempts,
+                            recovered=is_recovery,
+                        )
+
+                # Clean corrupt/empty partial files when indicated
+                if any(tok in raw_msg.lower() for tok in _BAD_PART_TOKENS):
+                    _cleanup_corrupt_partials(attempt_paths)
+
+                # Decide whether to retry same strategy OR advance to next strategy
+                if last_kind == "permanent":
+                    # Still avoid looping forever; break immediately for definitely removed/private tracks.
+                    break
+
+                if last_kind in ("postprocess", "format"):
+                    strat_idx += 1
+                    retries_on_current = 0
+                    if strat_idx < len(strategies) and self.display:
+                        self.display.update_task(
+                            target.task_id,
+                            phase="retrying",
+                            attempt=total_attempts + 1,
+                            strategy=strategies[strat_idx].name,
+                            status_note=f"fallback:{strategies[strat_idx].name}",
+                        )
+                    continue
+
+                if last_kind == "rate_limit":
+                    delay = min(self.max_backoff * 1.5, self.base_backoff * (2 ** min(retries_on_current + 1, 5)) + random.uniform(0.5, 2.0))
+                    self._trigger_cooldown(delay)
+                elif last_kind == "stale_url":
+                    delay = min(self.max_backoff, self.base_backoff * (1.5 ** retries_on_current) + random.uniform(0.1, 0.6))
+                else:
+                    delay = min(self.max_backoff, self.base_backoff * (2 ** min(retries_on_current, 4)) + random.uniform(0.0, 0.5))
+
+                retries_on_current += 1
+                if retries_on_current >= max_retries:
+                    strat_idx += 1
+                    retries_on_current = 0
+                    if strat_idx >= len(strategies):
+                        break
+                    continue
+
+                if self.display:
+                    self.display.update_task(
+                        target.task_id,
+                        phase="retrying",
+                        attempt=total_attempts + 1,
+                        strategy=strategy.name,
+                        status_note=f"retry {retries_on_current}/{max_retries} ({math.ceil(delay)}s)",
+                    )
+                if self._sleep(delay):
+                    break
+
+        return TrackResult(
+            target=target,
+            status="failed",
+            error=last_error or "download failed after all retries and fallbacks",
+            error_kind=last_kind,
+            attempts=total_attempts,
+        )
+
+    def download_url(self, url: str) -> RunSummary:
+        """Download a single track, playlist, artist, likes, or any yt-dlp URL."""
+        started_at = time.monotonic()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        summary = RunSummary(output_dir=self.output_dir)
+
+        if not self.ffmpeg_available and not self._warned_no_ffmpeg:
+            needs_ffmpeg = (
+                self.config.audio_format != "best"
+                or self.config.embed_metadata
+                or self.config.embed_thumbnail
+            )
+            if needs_ffmpeg and self.display:
+                self._warned_no_ffmpeg = True
+                self.display.warn(
+                    "ffmpeg not found — saving native audio without conversion/embedding (install ffmpeg to enable)."
+                )
+
+        # Probe URL rapidly (single track or flat playlist listing)
+        if self.display:
+            self.display.register_task("probe", normalize_url(url))
+        try:
+            info = self.probe(url)
+        except Exception as exc:
+            if self.display:
+                self.display.clear_task("probe")
+            # If flat probe fails unexpectedly, still attempt a direct single-track download
+            # with the full retry/fallback cascade rather than giving up!
+            fallback_target = TrackTarget(
+                task_id="direct",
+                url=normalize_url(url),
+                title=normalize_url(url),
+            )
+            if self.display:
+                self.display.set_total(1, fallback_target.display_title)
+            res = self._download_single(fallback_target, is_playlist=False, is_recovery=False)
+            summary.results.append(res)
+            if res.status == "done":
+                summary.succeeded = 1
+            elif res.status == "skipped":
+                summary.skipped = 1
+            else:
+                summary.failed = 1
+                msg = res.error or clean_error_message(str(exc))
+                summary.failed_items.append((fallback_target.display_title, msg))
+            summary.elapsed = time.monotonic() - started_at
+            return summary
+
+        if self.display:
+            self.display.clear_task("probe")
+        collection_title, targets, is_playlist = self._build_targets(url, info)
+        summary.is_playlist = is_playlist
+        summary.collection_title = collection_title
+        summary.collection_artwork_url = extract_artwork_url(info)
+        if not targets:
+            summary.elapsed = time.monotonic() - started_at
+            return summary
+
+        if self.display:
+            self.display.set_total(len(targets), collection_title)
+
+        if is_playlist and self.custom_stem and self.display:
+            self.display.warn(
+                f"URL is a playlist ({len(targets)} tracks) — saving into folder '{self.output_dir}'."
+            )
+
+        # Fast path: single track
+        if not is_playlist or len(targets) == 1:
+            res = self._download_single(targets[0], is_playlist=is_playlist, is_recovery=False)
+            summary.results.append(res)
+            if res.status == "done":
+                summary.succeeded = 1
+            elif res.status == "skipped":
+                summary.skipped = 1
+            else:
+                summary.failed = 1
+                summary.failed_items.append((targets[0].display_title, res.error))
+                if self.display:
+                    self.display.finish_task(targets[0].task_id, "failed", title=targets[0].display_title, detail=res.error)
+            summary.elapsed = time.monotonic() - started_at
+            return summary
+
+        # Parallel pass for playlists / collections
+        deferred_for_recovery: list[TrackResult] = []
+        workers = max(1, min(self.config.concurrency, len(targets)))
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(self._download_single, t, is_playlist=True, is_recovery=False): t
+                for t in targets
+            }
+            for fut in as_completed(future_map):
+                target = future_map[fut]
+                try:
+                    res = fut.result()
+                except Exception as exc:
+                    res = TrackResult(
+                        target=target,
+                        status="failed",
+                        error=clean_error_message(str(exc)),
+                        error_kind="unknown",
+                    )
+
+                if res.status == "done":
+                    summary.succeeded += 1
+                    summary.results.append(res)
+                elif res.status == "skipped":
+                    summary.skipped += 1
+                    summary.results.append(res)
+                elif (
+                    self.config.recovery_pass
+                    and res.error_kind not in ("permanent", "cancelled")
+                    and not self._cancel.is_set()
+                ):
+                    deferred_for_recovery.append(res)
+                    if self.display:
+                        self.display.finish_task(target.task_id, "deferred", title=target.display_title, detail=res.error)
+                else:
+                    summary.failed += 1
+                    summary.results.append(res)
+                    summary.failed_items.append((target.display_title, res.error))
+                    if self.display:
+                        self.display.finish_task(target.task_id, "failed", title=target.display_title, detail=res.error)
+
+        # Gentle sequential Recovery Pass for stubborn tracks that failed during parallel pass
+        if deferred_for_recovery and not self._cancel.is_set():
+            if self.display:
+                self.display.set_recovery_pass(True)
+            for prev_res in deferred_for_recovery:
+                if self._cancel.is_set():
+                    summary.failed += 1
+                    summary.results.append(prev_res)
+                    summary.failed_items.append((prev_res.target.display_title, "cancelled"))
+                    continue
+                rec_res = self._download_single(prev_res.target, is_playlist=True, is_recovery=True)
+                summary.results.append(rec_res)
+                if rec_res.status == "done":
+                    summary.succeeded += 1
+                    summary.recovered += 1
+                elif rec_res.status == "skipped":
+                    summary.skipped += 1
+                else:
+                    summary.failed += 1
+                    summary.failed_items.append((rec_res.target.display_title, rec_res.error))
+                    if self.display:
+                        self.display.finish_task(prev_res.target.task_id, "failed", title=prev_res.target.display_title, detail=rec_res.error)
+            if self.display:
+                self.display.set_recovery_pass(False)
+
+        summary.elapsed = time.monotonic() - started_at
+        return summary

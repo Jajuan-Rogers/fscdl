@@ -1,0 +1,362 @@
+"""Tests for fscdl.engine resilience, retries, fallbacks, salvaging, and recovery pass."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Callable
+
+from fscdl.config import Config
+from fscdl.engine import DownloadEngine, build_strategies
+
+
+class _FakeYDL:
+    """Configurable fake yt-dlp instance for deterministic resilience testing."""
+
+    def __init__(self, opts: dict[str, Any], handler: Callable[[dict[str, Any], str, bool], dict[str, Any] | None]) -> None:
+        self.opts = opts
+        self._handler = handler
+
+    def __enter__(self) -> _FakeYDL:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    def extract_info(self, url: str, download: bool = False) -> dict[str, Any] | None:
+        return self._handler(self.opts, url, download)
+
+    def prepare_filename(self, info: dict[str, Any]) -> str:
+        return info.get("_filename", "")
+
+
+def test_build_strategies_deduplicates_without_ffmpeg() -> None:
+    strats = build_strategies(
+        requested_format="mp3",
+        embed_metadata=True,
+        embed_thumbnail=True,
+        ffmpeg_available=False,
+    )
+    assert all(not s.embed_metadata and not s.embed_thumbnail and s.convert_format is None for s in strats)
+    names = [s.name for s in strats]
+    assert "primary" in names
+    assert "progressive_mp3" in names
+    assert "any_format" in names
+
+
+def test_retries_transient_error_then_succeeds(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    out_file = tmp_path / "Artist - Track.m4a"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {"id": "1", "title": "Track", "uploader": "Artist", "webpage_url": url}
+        calls.append(opts)
+        if len(calls) < 3:
+            raise RuntimeError("HTTP Error 503: Service Unavailable")
+        out_file.write_bytes(b"audio" * 500)
+        return {"id": "1", "title": "Track", "uploader": "Artist", "filepath": str(out_file)}
+
+    cfg = Config(retries=4, embed_metadata=True, embed_thumbnail=True)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=True,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/track")
+    assert summary.succeeded == 1
+    assert summary.failed == 0
+    assert len(calls) == 3
+    assert out_file.exists()
+
+
+def test_thumbnail_failure_falls_back_to_no_thumb(tmp_path: Path) -> None:
+    seen_thumb_flags: list[bool] = []
+    out_file = tmp_path / "Artist - Track.mp3"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {"id": "2", "title": "Track", "uploader": "Artist", "webpage_url": url}
+        seen_thumb_flags.append(bool(opts.get("writethumbnail")))
+        if opts.get("writethumbnail"):
+            raise RuntimeError("ERROR: EmbedThumbnail failed: artwork 404")
+        out_file.write_bytes(b"mp3" * 500)
+        return {"id": "2", "title": "Track", "uploader": "Artist", "filepath": str(out_file)}
+
+    cfg = Config(audio_format="mp3", embed_metadata=True, embed_thumbnail=True, retries=3)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=True,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/track")
+    assert summary.succeeded == 1
+    assert seen_thumb_flags == [True, False]
+
+
+def test_postprocess_failure_salvages_already_downloaded_audio(tmp_path: Path) -> None:
+    out_file = tmp_path / "Artist - Salvaged.m4a"
+    attempts = 0
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        nonlocal attempts
+        if not download:
+            return {"id": "3", "title": "Salvaged", "uploader": "Artist", "webpage_url": url}
+        attempts += 1
+        out_file.write_bytes(b"m4a" * 800)
+        # Notify progress hook before ffmpeg throws
+        for hook in opts.get("progress_hooks", []):
+            hook({"status": "finished", "filename": str(out_file), "total_bytes": out_file.stat().st_size})
+        raise RuntimeError("Postprocessing: ffmpeg metadata write failed")
+
+    cfg = Config(retries=3, embed_metadata=True, embed_thumbnail=True)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=True,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/salvaged")
+    assert summary.succeeded == 1
+    assert attempts == 1  # salvaged immediately without re-downloading!
+    assert summary.results[0].strategy_used.endswith("+salvaged")
+
+
+def test_format_unavailable_falls_back_to_progressive_mp3(tmp_path: Path) -> None:
+    seen_formats: list[str | None] = []
+    out_file = tmp_path / "Artist - Fallback.mp3"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {"id": "4", "title": "Fallback", "uploader": "Artist", "webpage_url": url}
+        fmt = opts.get("format")
+        seen_formats.append(fmt)
+        if fmt and "http_mp3_128" not in fmt:
+            raise RuntimeError("ERROR: Requested format is not available")
+        out_file.write_bytes(b"mp3" * 500)
+        return {"id": "4", "title": "Fallback", "uploader": "Artist", "filepath": str(out_file)}
+
+    cfg = Config(audio_format="best", embed_metadata=False, embed_thumbnail=False, retries=2)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/fallback")
+    assert summary.succeeded == 1
+    assert any(f and "http_mp3_128" in f for f in seen_formats)
+
+
+def test_playlist_recovery_pass_rescues_stubborn_track(tmp_path: Path) -> None:
+    attempts_by_url: dict[str, int] = {}
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {
+                "_type": "playlist",
+                "title": "My Set",
+                "entries": [
+                    {"id": "10", "title": "Good Track", "uploader": "A", "url": "https://soundcloud.com/a/good"},
+                    {"id": "11", "title": "Flaky Track", "uploader": "B", "url": "https://soundcloud.com/b/flaky"},
+                ],
+            }
+        count = attempts_by_url.get(url, 0) + 1
+        attempts_by_url[url] = count
+        if "flaky" in url and opts.get("hls_prefer_native", True):
+            # Only succeeds when fallback strategy toggles hls_prefer_native=False or retry count allows recovery
+            raise RuntimeError("HTTP Error 502: Bad Gateway")
+        target_file = tmp_path / "My Set" / f"{url.rsplit('/', 1)[-1]}.mp3"
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_bytes(b"ok" * 600)
+        return {"id": "x", "title": "ok", "filepath": str(target_file)}
+
+    cfg = Config(concurrency=2, retries=1, recovery_pass=True)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/a/sets/my-set")
+    assert summary.succeeded == 2
+    assert summary.failed == 0
+
+
+def test_archive_skips_previously_downloaded_track(tmp_path: Path) -> None:
+    archive_file = tmp_path / "archive.txt"
+    archive_file.write_text("soundcloud 99\n", encoding="utf-8")
+    download_called = False
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        nonlocal download_called
+        if not download:
+            return {"id": "99", "title": "Cached", "uploader": "Artist", "extractor_key": "Soundcloud"}
+        download_called = True
+        raise AssertionError("Should have skipped via archive!")
+
+    cfg = Config(use_archive=True, archive_file=str(archive_file))
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/cached")
+    assert summary.skipped == 1
+    assert not download_called
+
+
+def test_direct_download_fallback_when_probe_fails(tmp_path: Path) -> None:
+    out_file = tmp_path / "direct.mp3"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            raise RuntimeError("Transient probe failure")
+        out_file.write_bytes(b"ok" * 600)
+        return {"id": "77", "title": "Direct", "uploader": "Artist", "filepath": str(out_file)}
+
+    cfg = Config(retries=2)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+        base_backoff=0.0,
+        max_backoff=0.0,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/direct")
+    assert summary.succeeded == 1
+    assert summary.failed == 0
+
+
+def test_m4a_strategy_prefers_aac_and_converts_thumbnail_to_jpg(tmp_path: Path) -> None:
+    strats = build_strategies(
+        requested_format="m4a",
+        embed_metadata=True,
+        embed_thumbnail=True,
+        ffmpeg_available=True,
+    )
+    names = [s.name for s in strats]
+    assert "hls_aac" in names
+    assert names.index("hls_aac") < names.index("progressive_mp3")
+    assert strats[0].fmt is not None
+    assert "ext=m4a" in strats[0].fmt
+    assert "acodec^=mp4a" in strats[0].fmt
+    assert strats[0].convert_format == "m4a"
+
+    seen_pps: list[list[dict[str, Any]]] = []
+    out_file = tmp_path / "song.m4a"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {"id": "88", "title": "M4A Track", "uploader": "Artist", "webpage_url": url}
+        seen_pps.append(list(opts.get("postprocessors", [])))
+        out_file.write_bytes(b"m4a" * 600)
+        return {"id": "88", "title": "M4A Track", "uploader": "Artist", "filepath": str(out_file)}
+
+    cfg = Config(audio_format="m4a", embed_metadata=True, embed_thumbnail=True)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        custom_stem="song",
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=True,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/m4a-track")
+    assert summary.succeeded == 1
+    pp_keys = [p["key"] for p in seen_pps[0]]
+    assert pp_keys == [
+        "FFmpegExtractAudio",
+        "FFmpegMetadata",
+        "FFmpegThumbnailsConvertor",
+        "EmbedThumbnail",
+    ]
+    assert seen_pps[0][0]["preferredcodec"] == "m4a"
+    assert seen_pps[0][2]["format"] == "jpg"
+
+
+def test_m4a_custom_output_does_not_skip_when_only_mp3_exists(tmp_path: Path) -> None:
+    (tmp_path / "song.mp3").write_bytes(b"mp3" * 600)
+    out_m4a = tmp_path / "song.m4a"
+    downloaded = False
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        nonlocal downloaded
+        if not download:
+            return {"id": "89", "title": "Song", "uploader": "Artist", "webpage_url": url}
+        downloaded = True
+        out_m4a.write_bytes(b"m4a" * 600)
+        return {"id": "89", "title": "Song", "uploader": "Artist", "filepath": str(out_m4a)}
+
+    cfg = Config(audio_format="m4a", skip_existing=True, overwrite=False)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        custom_stem="song",
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=True,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/song")
+    assert downloaded is True
+    assert summary.succeeded == 1
+    assert out_m4a.exists()
+
+    # Second run now sees song.m4a and skips instantly.
+    downloaded = False
+    summary2 = engine.download_url("https://soundcloud.com/artist/song")
+    assert downloaded is False
+    assert summary2.skipped == 1
+
+
+def test_downloaded_filename_strips_bracketed_id_and_captures_artwork(tmp_path: Path) -> None:
+    dirty_file = tmp_path / "Artist - Night Drive [1849203847].m4a"
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {
+                "id": "1849203847",
+                "title": "Night Drive [1849203847]",
+                "uploader": "Artist",
+                "webpage_url": url,
+                "thumbnail": "https://i1.sndcdn.com/artworks-abc-t500x500.jpg",
+            }
+        dirty_file.write_bytes(b"m4a" * 600)
+        return {
+            "id": "1849203847",
+            "title": "Night Drive [1849203847]",
+            "uploader": "Artist",
+            "filepath": str(dirty_file),
+            "duration": 215,
+            "thumbnail": "https://i1.sndcdn.com/artworks-abc-t500x500.jpg",
+        }
+
+    cfg = Config(audio_format="m4a", embed_metadata=False, embed_thumbnail=False)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+    )
+    summary = engine.download_url("https://soundcloud.com/artist/night-drive")
+    assert summary.succeeded == 1
+    res = summary.results[0]
+    assert res.filepath == str(tmp_path / "Artist - Night Drive.m4a")
+    assert Path(res.filepath).exists()
+    assert not dirty_file.exists()
+    assert res.target.display_title == "Artist - Night Drive"
+    assert res.artwork_url == "https://i1.sndcdn.com/artworks-abc-t500x500.jpg"
+    assert res.duration == 215
+
+
