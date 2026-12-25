@@ -677,7 +677,11 @@ def print_config_table(console: Console, cfg_dict: dict, cfg_path: str) -> None:
     table.add_column("Value", style="white")
 
     for key, value in cfg_dict.items():
-        if key == "concurrency" and value == 0:
+        if key == "auth_token":
+            from fscdl.utils import mask_secret
+
+            rendered = f"[dim]{mask_secret(value)}[/dim]" if not value else f"[bold #ffd54f]{mask_secret(value)}[/]"
+        elif key == "concurrency" and value == 0:
             rendered = "[bold #00e676]all[/] [dim](up to 64 parallel)[/dim]"
         elif value is None:
             rendered = "[dim]not set[/dim]"

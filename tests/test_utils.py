@@ -134,3 +134,18 @@ def test_formatters_and_rate_limit() -> None:
     assert parse_rate_limit("500K") == 500 * 1024
     assert parse_rate_limit("bad") is None
     assert clean_error_message("ERROR: [soundcloud] 123: boom\n") == "boom"
+
+
+def test_auth_token_helpers() -> None:
+    from fscdl.utils import mask_secret, normalize_auth_token
+
+    assert normalize_auth_token("OAuth 2-123456-7890-abcdef") == "2-123456-7890-abcdef"
+    assert normalize_auth_token("  'Bearer tok_xyz'  ") == "tok_xyz"
+    assert normalize_auth_token("none") is None
+    assert normalize_auth_token("") is None
+    assert normalize_auth_token(None) is None
+
+    assert mask_secret(None) == "not set"
+    assert mask_secret("short") == "••••"
+    assert mask_secret("2-123456-7890-abcdef") == "2-12…cdef"
+

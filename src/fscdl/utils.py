@@ -66,6 +66,28 @@ def strip_bracketed_numbers(name: str) -> str:
     return f"{cleaned}{suffix}"
 
 
+def normalize_auth_token(raw: str | None) -> str | None:
+    """Clean a pasted SoundCloud OAuth token (strips quotes, whitespace, and 'OAuth '/'Bearer ' prefix)."""
+    if raw is None:
+        return None
+    token = str(raw).strip().strip('"').strip("'").strip()
+    if not token or token.lower() in ("none", "null", "unset"):
+        return None
+    for prefix in ("oauth ", "bearer "):
+        if token.lower().startswith(prefix):
+            token = token[len(prefix):].strip()
+    return token or None
+
+
+def mask_secret(value: str | None) -> str:
+    """Return a masked display string for sensitive values like auth tokens."""
+    if not value:
+        return "not set"
+    if len(value) <= 8:
+        return "••••"
+    return f"{value[:4]}…{value[-4:]}"
+
+
 def is_ffmpeg_available() -> bool:
     """Return True if ffmpeg is installed and executable on PATH."""
     return shutil.which("ffmpeg") is not None

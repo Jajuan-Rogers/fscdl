@@ -112,3 +112,20 @@ def test_reset_config(tmp_path: Path) -> None:
 def test_unknown_key_raises() -> None:
     with pytest.raises(ValueError):
         resolve_key("totally_unknown_key")
+
+
+def test_auth_token_normalization_and_permissions(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    cfg_path = tmp_path / "fscdl.json"
+    key, val, saved = set_config_value("token", "OAuth 2-123456-secret-xyz9", cfg_path)
+    assert key == "auth_token"
+    assert val == "2-123456-secret-xyz9"
+    if os.name == "posix":
+        mode = stat.S_IMODE(saved.stat().st_mode)
+        assert mode == 0o600
+    reloaded, warning = load_config(cfg_path)
+    assert warning is None
+    assert reloaded.auth_token == "2-123456-secret-xyz9"
+

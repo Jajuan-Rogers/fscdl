@@ -14,6 +14,7 @@ from fscdl.platform_info import (
     default_config_file,
     detect_platform,
 )
+from fscdl.utils import normalize_auth_token
 
 VALID_AUDIO_FORMATS = ("best", "mp3", "m4a", "opus", "flac", "wav", "ogg", "aac")
 
@@ -72,7 +73,12 @@ KEY_ALIASES: dict[str, str] = {
     "archive": "use_archive",
     "use_archive": "use_archive",
     "archive_file": "archive_file",
-    # cookies
+    # auth / cookies
+    "token": "auth_token",
+    "auth": "auth_token",
+    "oauth": "auth_token",
+    "oauth_token": "auth_token",
+    "auth_token": "auth_token",
     "cookies": "cookies_file",
     "cookies_file": "cookies_file",
     "browser": "cookies_from_browser",
@@ -110,6 +116,7 @@ BOOL_FIELDS = {
 
 OPTIONAL_STR_FIELDS = {
     "default_output",
+    "auth_token",
     "cookies_file",
     "cookies_from_browser",
     "rate_limit",
@@ -165,6 +172,7 @@ class Config:
     kitty_artwork: bool = True
     use_archive: bool = False
     archive_file: str = field(default_factory=default_archive_path)
+    auth_token: str | None = None
     cookies_file: str | None = None
     cookies_from_browser: str | None = None
     rate_limit: str | None = None
@@ -230,6 +238,9 @@ def _coerce_value(key: str, raw: Any) -> Any:
         except (TypeError, ValueError) as exc:
             raise ValueError(f"Expected integer for {key!r}, got {raw!r}") from exc
         return max(low, min(high, val))
+
+    if key == "auth_token":
+        return normalize_auth_token(None if raw is None else str(raw))
 
     if key in OPTIONAL_STR_FIELDS:
         if raw is None:
@@ -324,6 +335,11 @@ def save_config(cfg: Config, path: Path | None = None) -> Path:
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        if cfg.auth_token and os.name == "posix":
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
         os.replace(tmp_name, cfg_path)
     except Exception:
         try:

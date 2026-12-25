@@ -167,3 +167,76 @@ def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     assert main(["get", "https://soundcloud.com/artist/old", "-o", str(out_dir), "--rename"]) == 0
     assert captured_stems == ["Fresh Track Name"]
 
+
+def test_cli_likes_requires_token_and_masks_in_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+) -> None:
+    cfg_path = tmp_path / "fscdl.json"
+    monkeypatch.setenv("FSCDL_CONFIG", str(cfg_path))
+    monkeypatch.delenv("FSCDL_AUTH_TOKEN", raising=False)
+
+    assert main(["likes", "-o", str(tmp_path / "likes")]) == 2
+    assert "auth token" in capsys.readouterr().out.lower()
+
+    secret = "2-123456-999999-abcdef"
+    assert main(["config", "set", "token", f"OAuth {secret}"]) == 0
+    set_out = capsys.readouterr().out
+    assert secret not in set_out
+    assert "2-12…cdef" in set_out
+
+    assert main(["config", "show"]) == 0
+    show_out = capsys.readouterr().out
+    assert secret not in show_out
+    assert "2-12…cdef" in show_out
+
+
+def test_cli_likes_resolves_and_respects_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fscdl import cli
+    from fscdl.engine import RunSummary
+
+    cfg_path = tmp_path / "fscdl.json"
+    monkeypatch.setenv("FSCDL_CONFIG", str(cfg_path))
+    monkeypatch.setenv("FSCDL_AUTH_TOKEN", "2-111-token-xyz")
+    out_dir = tmp_path / "likes"
+    out_dir.mkdir()
+
+    seen_count: list[int] = []
+    seen_tokens: list[str | None] = []
+
+    monkeypatch.setattr(
+        cli,
+        "resolve_authenticated_likes_url",
+        lambda tok: ("https://soundcloud.com/tester/likes", "Tester"),
+    )
+
+    def fake_probe(self, url: str):
+        seen_tokens.append(self.config.auth_token)
+        assert url == "https://soundcloud.com/tester/likes"
+        return {
+            "_type": "playlist",
+            "title": "Tester (Likes)",
+            "entries": [
+                {"id": str(i), "title": f"Song {i}", "uploader": "Art", "url": f"https://soundcloud.com/art/s{i}"}
+                for i in range(5)
+            ],
+        }
+
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None):
+        seen_count.append(len(targets))
+        return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
+
+    monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe)
+    monkeypatch.setattr(cli.DownloadEngine, "download_targets", fake_dl_targets)
+
+    assert main(["likes", "-o", str(out_dir), "--limit", "2"]) == 0
+    assert seen_tokens == ["2-111-token-xyz"]
+    assert seen_count == [2]
+
+    # Also verify `fscdl get https://soundcloud.com/you/likes` auto-resolves
+    seen_count.clear()
+    assert main(["get", "https://soundcloud.com/you/likes", "-o", str(out_dir), "--limit", "3"]) == 0
+    assert seen_count == [3]
+
+

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import threading
 import time
+import urllib.error
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,6 +22,7 @@ from fscdl.utils import (
     classify_error,
     clean_error_message,
     is_ffmpeg_available,
+    normalize_auth_token,
     normalize_url,
     parse_rate_limit,
     sanitize_filename,
@@ -379,6 +383,59 @@ class DownloadArchive:
                 pass
 
 
+def _is_soundcloud_url(url: str | None) -> bool:
+    if not url:
+        return False
+    low = url.lower()
+    return "soundcloud.com" in low or "sndcdn.com" in low
+
+
+def resolve_authenticated_likes_url(auth_token: str, timeout: float = 10.0) -> tuple[str, str | None]:
+    """Resolve the signed-in SoundCloud user's likes URL via ``/me`` using an OAuth token.
+
+    Returns ``(likes_url, username)``. Raises ``RuntimeError`` without ever
+    including the raw token in the error message.
+    """
+    token = normalize_auth_token(auth_token)
+    if not token:
+        raise RuntimeError("SoundCloud auth token is empty or invalid.")
+
+    req = urllib.request.Request(
+        "https://api-v2.soundcloud.com/me",
+        headers={
+            "Authorization": f"OAuth {token}",
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (fscdl)",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            payload = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RuntimeError(
+                f"SoundCloud rejected the auth token (HTTP {exc.code}). Check or refresh your token."
+            ) from exc
+        raise RuntimeError(f"SoundCloud API error while resolving likes (HTTP {exc.code}).") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Could not contact SoundCloud API to resolve likes ({clean_error_message(str(exc))}).") from exc
+
+    if not isinstance(payload, dict):
+        raise RuntimeError("Unexpected response from SoundCloud /me endpoint.")
+
+    username = payload.get("username") or payload.get("permalink")
+    permalink_url = (payload.get("permalink_url") or "").strip().rstrip("/")
+    if permalink_url and _is_soundcloud_url(permalink_url):
+        likes_url = permalink_url if permalink_url.endswith("/likes") else f"{permalink_url}/likes"
+        return likes_url, (str(username) if username else None)
+
+    permalink = (payload.get("permalink") or "").strip().strip("/")
+    if permalink:
+        return f"https://soundcloud.com/{permalink}/likes", (str(username) if username else permalink)
+
+    raise RuntimeError("SoundCloud /me response did not include a user profile URL.")
+
+
 class DownloadEngine:
     """Concurrent, fault-tolerant SoundCloud downloader built on yt-dlp."""
 
@@ -409,7 +466,8 @@ class DownloadEngine:
         self._cancel = threading.Event()
         self._cooldown_lock = threading.Lock()
         self._cooldown_until = 0.0
-        self._has_cookies = bool(config.cookies_file or config.cookies_from_browser)
+        self._auth_token = normalize_auth_token(config.auth_token)
+        self._has_cookies = bool(config.cookies_file or config.cookies_from_browser or self._auth_token)
         self._warned_no_ffmpeg = False
 
     def cancel(self) -> None:
@@ -436,7 +494,7 @@ class DownloadEngine:
             return self._cancel.is_set()
         return self._cancel.wait(timeout=seconds)
 
-    def _base_ydl_opts(self, logger: _QuietLogger) -> dict[str, Any]:
+    def _base_ydl_opts(self, logger: _QuietLogger, *, for_url: str | None = None) -> dict[str, Any]:
         opts: dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
@@ -460,6 +518,11 @@ class DownloadEngine:
             "source_address": None,
             "nocolor": True,
         }
+        if self._auth_token and (for_url is None or _is_soundcloud_url(for_url)):
+            # yt-dlp's SoundCloud extractor verifies this via connect/session and scopes
+            # the Authorization: OAuth header to API calls (never leaking it to CDN hosts).
+            opts["username"] = "oauth"
+            opts["password"] = self._auth_token
         if self.config.cookies_file:
             opts["cookiefile"] = self.config.cookies_file
         if self.config.cookies_from_browser:
@@ -473,7 +536,7 @@ class DownloadEngine:
         """Extract metadata rapidly using flat playlist resolution."""
         clean_url = normalize_url(url)
         logger = _QuietLogger()
-        opts = self._base_ydl_opts(logger)
+        opts = self._base_ydl_opts(logger, for_url=clean_url)
         opts.update(
             {
                 "extract_flat": "in_playlist",
@@ -715,7 +778,7 @@ class DownloadEngine:
                         status_note=label,
                     )
 
-            opts = self._base_ydl_opts(logger)
+            opts = self._base_ydl_opts(logger, for_url=target.url)
             opts.update(
                 {
                     "outtmpl": {"default": outtmpl},

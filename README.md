@@ -73,6 +73,23 @@ fscdl config get output            # Print a single setting
 fscdl config reset                 # Restore defaults
 ```
 
+### Download liked music with an OAuth auth token
+
+Grab your `oauth_token` cookie value from `soundcloud.com` in your browser DevTools, then either save it once or pass it inline:
+
+```bash
+# Save once (stored with owner-only 0600 permissions and masked in `config show`)
+fscdl config set token <YOUR_OAUTH_TOKEN>
+fscdl likes -o ~/Music/Likes
+
+# Or pass per-run via flag or environment variable
+fscdl likes --token <YOUR_OAUTH_TOKEN> -o ~/Music/Likes
+FSCDL_AUTH_TOKEN=<YOUR_OAUTH_TOKEN> fscdl likes --limit 25
+
+# Also works with `get` and `soundcloud.com/you/likes`
+fscdl get https://soundcloud.com/you/likes --token <YOUR_OAUTH_TOKEN>
+```
+
 ### Inspect metadata without downloading
 
 ```bash
@@ -97,6 +114,7 @@ fscdl info https://soundcloud.com/artist/sets/album
   "kitty_artwork": true,
   "use_archive": false,
   "archive_file": "~/.config/fscdl/archive.txt",
+  "auth_token": null,
   "cookies_file": null,
   "cookies_from_browser": null,
   "rate_limit": null,
@@ -124,6 +142,8 @@ Override the config path at any time via `FSCDL_CONFIG=/path/to/custom.json`.
 | `--thumbnail / --no-thumbnail` | Embed cover artwork |
 | `--artwork / --no-artwork` | Display compact artwork + artist/title in Kitty terminal |
 | `--recovery / --no-recovery` | Sequential second pass for failed playlist tracks |
+| `--token TOKEN` | SoundCloud OAuth token (or `FSCDL_AUTH_TOKEN` / `config set token`) |
+| `--limit N` | (`likes`) Download only the first N liked tracks |
 | `--cookies FILE` | Netscape cookies file for Go+/private tracks |
 | `--cookies-from-browser NAME` | Extract cookies from `chrome`, `firefox`, `brave`, etc. |
 | `--failed-file FILE` | Write failed tracks/reasons to a TSV file |

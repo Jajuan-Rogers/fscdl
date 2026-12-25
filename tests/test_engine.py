@@ -428,5 +428,68 @@ def test_custom_stem_overrides_outtmpl_and_preserves_title(tmp_path: Path) -> No
     assert summary.results[0].target.display_title == "My 100% Pure Track"
 
 
+def test_auth_token_scoped_to_soundcloud_only(tmp_path: Path) -> None:
+    from fscdl.engine import _QuietLogger
+
+    cfg = Config(auth_token="OAuth 2-99999-secret-token")
+    engine = DownloadEngine(cfg, output_dir=tmp_path, ffmpeg_available=False)
+    assert engine._has_cookies is True
+
+    sc_opts = engine._base_ydl_opts(_QuietLogger(), for_url="https://soundcloud.com/user/likes")
+    assert sc_opts["username"] == "oauth"
+    assert sc_opts["password"] == "2-99999-secret-token"
+    assert "http_headers" not in sc_opts
+
+    other_opts = engine._base_ydl_opts(_QuietLogger(), for_url="https://example.com/track")
+    assert "username" not in other_opts
+    assert "password" not in other_opts
+
+
+def test_resolve_authenticated_likes_url(monkeypatch) -> None:
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+
+    from fscdl.engine import resolve_authenticated_likes_url
+
+    class _FakeResp:
+        def __init__(self, body: dict[str, Any]) -> None:
+            self._data = json.dumps(body).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def read(self) -> bytes:
+            return self._data
+
+    seen_auth: list[str] = []
+
+    def fake_urlopen(req, timeout=10.0):
+        seen_auth.append(req.get_header("Authorization"))
+        return _FakeResp({"username": "Jajuan", "permalink_url": "https://soundcloud.com/jajuan-r"})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    likes_url, username = resolve_authenticated_likes_url("OAuth 2-111-abc")
+    assert likes_url == "https://soundcloud.com/jajuan-r/likes"
+    assert username == "Jajuan"
+    assert seen_auth == ["OAuth 2-111-abc"]
+
+    def fake_401(req, timeout=10.0):
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_401)
+    try:
+        resolve_authenticated_likes_url("super-secret-tok")
+        raise AssertionError("Expected RuntimeError on 401")
+    except RuntimeError as exc:
+        assert "401" in str(exc)
+        assert "super-secret-tok" not in str(exc)
+
+
+
 
 
