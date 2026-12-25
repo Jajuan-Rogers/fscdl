@@ -70,3 +70,23 @@ def test_download_display_live_render_single_and_clear_probe() -> None:
         assert "\n" not in frame.plain
         assert "Cool Artist" in frame.plain
         display.finish_task("123", "done")
+
+
+def test_bar_sits_right_next_to_title_and_uses_thin_glyphs() -> None:
+    st = TaskState(
+        task_id="t",
+        title="Short Song",
+        phase="downloading",
+        downloaded=50,
+        total=100,
+        speed=1_000_000.0,
+        eta=1.0,
+    )
+    single = render_single_line_task(st, width=120, frame_idx=1).plain
+    assert "Short Song ━" in single
+    assert "█" not in single
+
+    overall = render_overall_line("My Mix", 5, 10, 5, 0, 0, 2_000_000.0, width=120, frame_idx=1).plain
+    assert "My Mix ━" in overall
+    assert "█" not in overall
+

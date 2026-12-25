@@ -7,7 +7,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Literal
 
-from rich.bar import Bar
 from rich.cells import cell_len, set_cell_size
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
@@ -32,82 +31,96 @@ TaskPhase = Literal[
 # Smooth braille spinner frames
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-# Signature fscdl palette for Rich's full-height block Bar ('█' + 1/8-cell edges on solid grey23 track)
-_DOWNLOAD_COLOR = "rgb(249,38,114)"
-_OVERALL_COLOR = "#00d7ff"
-_POST_COLOR = "#d580ff"
-_RECOVERY_COLOR = "#00e5ff"
+# Signature fscdl palette for crisp thin horizontal bars (never blend vertically when stacked)
+_DOWNLOAD_GRADIENT = ((255, 85, 0), (255, 160, 30), (255, 215, 64))
+_OVERALL_GRADIENT = ((0, 200, 255), (0, 230, 150))
+_POST_GRADIENT = ((190, 90, 255), (255, 80, 190))
+_RECOVERY_GRADIENT = ((0, 210, 255), (170, 100, 255))
 _RETRY_COLOR = "#ffb300"
 _DONE_COLOR = "#00e676"
 _SKIP_COLOR = "#4fc3f7"
 _FAIL_COLOR = "#ff5252"
-_TRACK_EMPTY_COLOR = "grey23"
+_TRACK_EMPTY_COLOR = "#3c3c4c"
 
-_BAR_CONSOLE = Console(force_terminal=True, color_system="truecolor", width=120)
+
+def _lerp_rgb(stops: tuple[tuple[int, int, int], ...], t: float) -> str:
+    """Interpolate a hex RGB color along two or more color stops."""
+    t = max(0.0, min(1.0, t))
+    if len(stops) == 1:
+        r, g, b = stops[0]
+        return f"#{r:02x}{g:02x}{b:02x}"
+    scaled = t * (len(stops) - 1)
+    idx = min(int(scaled), len(stops) - 2)
+    local_t = scaled - idx
+    r1, g1, b1 = stops[idx]
+    r2, g2, b2 = stops[idx + 1]
+    r = int(r1 + (r2 - r1) * local_t)
+    g = int(g1 + (g2 - g1) * local_t)
+    b = int(b1 + (b2 - b1) * local_t)
+    return f"#{r:02x}{g:02x}{b:02x}"
 
 
 def _build_bar(
     ratio: float,
     width: int,
+    gradient: tuple[tuple[int, int, int], ...],
     *,
-    complete_style: str,
-    finished_style: str | None = None,
-    pulse: bool = False,
-    pulse_style: str | None = None,
-    finished: bool = False,
-    animation_time: float | None = None,
+    pulse_offset: float | None = None,
+    solid_color: str | None = None,
 ) -> Text:
-    """Render Rich's full-height thick ``rich.bar.Bar`` onto a single Text line."""
+    """Build a crisp thin single-line Unicode bar of exact cell width."""
     width = max(4, width)
     ratio = max(0.0, min(1.0, ratio))
-
-    if pulse:
-        # Smooth sliding full-height block window for indeterminate states
-        t = (animation_time if animation_time is not None else time.monotonic()) * 0.9
-        phase = abs((t % 2.0) - 1.0)  # triangle wave 0 -> 1 -> 0
-        span = 28.0
-        begin = phase * (100.0 - span)
-        end = begin + span
-        bar_color = pulse_style or complete_style
-    elif finished:
-        begin, end = 0.0, 100.0
-        bar_color = finished_style or _DONE_COLOR
-    else:
-        begin, end = 0.0, ratio * 100.0
-        bar_color = complete_style
-
-    rich_bar = Bar(
-        size=100.0,
-        begin=begin,
-        end=end,
-        width=width,
-        color=bar_color,
-        bgcolor=_TRACK_EMPTY_COLOR,
-    )
     bar = Text(no_wrap=True, overflow="ignore")
-    opts = _BAR_CONSOLE.options.update_width(width)
-    for seg in rich_bar.__rich_console__(_BAR_CONSOLE, opts):
-        if seg.text and seg.text != "\n":
-            bar.append(seg.text, style=seg.style)
-    if cell_len(bar.plain) > width:
-        bar = Text(set_cell_size(bar.plain, width), style=bar_color, no_wrap=True, overflow="ignore")
+
+    if pulse_offset is not None:
+        center = pulse_offset % 1.0
+        for i in range(width):
+            pos = i / max(1, width - 1)
+            dist = abs(pos - center)
+            dist = min(dist, 1.0 - dist)
+            if dist < 0.22:
+                color = solid_color or _lerp_rgb(gradient, pos)
+                bar.append("━", style=f"bold {color}")
+            else:
+                bar.append("─", style=_TRACK_EMPTY_COLOR)
+        return bar
+
+    exact_fill = ratio * width
+    full = int(exact_fill)
+    frac = exact_fill - full
+
+    for i in range(full):
+        pos = i / max(1, width - 1)
+        color = solid_color or _lerp_rgb(gradient, pos)
+        bar.append("━", style=color)
+
+    remaining = width - full
+    if remaining > 0 and frac >= 0.35:
+        pos = full / max(1, width - 1)
+        color = solid_color or _lerp_rgb(gradient, pos)
+        bar.append("╸", style=color)
+        remaining -= 1
+
+    if remaining > 0:
+        bar.append("─" * remaining, style=_TRACK_EMPTY_COLOR)
+
     return bar
 
 
-def _fit_text(value: str, width: int) -> str:
-    """Clamp or right-pad a string to an exact terminal cell width with ellipsis."""
-    if width <= 0:
+def _fit_text(value: str, max_width: int) -> str:
+    """Clamp a string to at most ``max_width`` terminal cells with ellipsis (no trailing padding)."""
+    if max_width <= 0:
         return ""
     cleaned = value.replace("\n", " ").replace("\r", " ").replace("\t", " ").strip()
-    if cell_len(cleaned) <= width:
-        return set_cell_size(cleaned, width)
-    if width == 1:
+    if cell_len(cleaned) <= max_width:
+        return cleaned
+    if max_width == 1:
         return "…"
-    truncated = set_cell_size(cleaned, width - 1)
-    # Trim trailing space before ellipsis if present
-    while truncated and cell_len(truncated) > width - 1:
+    truncated = set_cell_size(cleaned, max_width - 1)
+    while truncated and cell_len(truncated) > max_width - 1:
         truncated = truncated[:-1]
-    return set_cell_size(truncated.rstrip() + "…", width)
+    return truncated.rstrip() + "…"
 
 
 def _append_fitted(line: Text, content: str, style: str, max_width: int) -> None:
@@ -230,13 +243,13 @@ def render_single_line_task(
     remaining = max(8, max_w - fixed)
 
     if max_w >= 110:
-        bar_w = 40
+        bar_w = 32
     elif max_w >= 80:
-        bar_w = min(40, max(24, remaining // 2 + 6))
-    elif max_w >= 55:
         bar_w = min(28, max(16, remaining // 2))
+    elif max_w >= 55:
+        bar_w = min(22, max(12, remaining // 2))
     else:
-        bar_w = min(16, max(8, remaining // 2))
+        bar_w = min(14, max(6, remaining // 2))
 
     # Ensure title always keeps at least a readable slice on narrow terminals
     bar_w = min(bar_w, max(6, remaining - 8))
@@ -244,33 +257,32 @@ def render_single_line_task(
 
     title_display = _fit_text(state.title, title_w)
 
-    # 5) Render Rich's built-in ProgressBar
-    now = time.monotonic()
-    is_pulse = state.phase in ("extracting", "postprocessing", "retrying", "queued") or (
+    # 5) Choose bar style / animation
+    pulse = (time.monotonic() * 1.15) if state.phase in ("extracting", "postprocessing", "retrying", "queued") or (
         state.phase in ("downloading", "recovering") and not state.total
-    )
+    ) else None
 
     if state.phase == "done":
-        bar = _build_bar(1.0, bar_w, complete_style=_DONE_COLOR, finished_style=_DONE_COLOR, finished=True)
+        bar = _build_bar(1.0, bar_w, _DOWNLOAD_GRADIENT, solid_color=_DONE_COLOR)
         tail_style = f"bold {_DONE_COLOR}"
     elif state.phase == "skipped":
-        bar = _build_bar(1.0, bar_w, complete_style=_SKIP_COLOR, finished_style=_SKIP_COLOR, finished=True)
+        bar = _build_bar(1.0, bar_w, _DOWNLOAD_GRADIENT, solid_color=_SKIP_COLOR)
         tail_style = _SKIP_COLOR
     elif state.phase == "failed":
-        bar = _build_bar(state.ratio, bar_w, complete_style=_FAIL_COLOR, finished_style=_FAIL_COLOR)
+        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, solid_color=_FAIL_COLOR)
         tail_style = f"bold {_FAIL_COLOR}"
     elif state.phase == "postprocessing":
-        bar = _build_bar(1.0, bar_w, complete_style=_POST_COLOR, pulse=True, pulse_style=_POST_COLOR, animation_time=now)
+        bar = _build_bar(1.0, bar_w, _POST_GRADIENT, pulse_offset=pulse)
         tail_style = "bold #d580ff"
     elif state.phase == "retrying":
-        bar = _build_bar(state.ratio, bar_w, complete_style=_RETRY_COLOR, pulse=True, pulse_style=_RETRY_COLOR, animation_time=now)
+        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, pulse_offset=pulse, solid_color=_RETRY_COLOR)
         tail_style = f"bold {_RETRY_COLOR}"
     elif state.phase == "recovering" or state.is_recovery:
-        bar = _build_bar(state.ratio, bar_w, complete_style=_RECOVERY_COLOR, pulse=is_pulse, pulse_style=_RECOVERY_COLOR, animation_time=now)
+        bar = _build_bar(state.ratio, bar_w, _RECOVERY_GRADIENT, pulse_offset=pulse)
         tail_style = "bold #00e5ff"
     else:
-        bar = _build_bar(state.ratio, bar_w, complete_style=_DOWNLOAD_COLOR, pulse=is_pulse, pulse_style="#ff9e2c", animation_time=now)
-        tail_style = "bold white"
+        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, pulse_offset=pulse)
+        tail_style = "bold #ffd54f"
 
     line.append(f"{icon} ", style=icon_style)
     line.append(title_display, style="bold white" if state.phase not in ("skipped", "failed") else "dim white")
@@ -326,24 +338,23 @@ def render_overall_line(
     fixed = cell_len(prefix_icon) + 1 + 1 + cell_len(tail_str)
     remaining = max(8, max_w - fixed)
     if max_w >= 110:
-        bar_w = 40
+        bar_w = 32
     elif max_w >= 80:
-        bar_w = min(40, max(24, remaining // 2 + 4))
+        bar_w = min(28, max(16, remaining // 2))
     else:
-        bar_w = min(24, max(8, remaining // 2))
+        bar_w = min(22, max(8, remaining // 2))
     bar_w = min(bar_w, max(6, remaining - 6))
     label_w = max(4, remaining - bar_w)
 
     title = f"[recovery] {label}" if is_recovery_pass else label
     title_display = _fit_text(title, label_w)
 
-    bar_color = _RECOVERY_COLOR if is_recovery_pass else _OVERALL_COLOR
+    gradient = _RECOVERY_GRADIENT if is_recovery_pass else _OVERALL_GRADIENT
     bar = _build_bar(
         ratio,
         bar_w,
-        complete_style=bar_color,
-        finished_style=_DONE_COLOR if (done_all and failed == 0) else bar_color,
-        finished=done_all,
+        gradient,
+        solid_color=_DONE_COLOR if (done_all and failed == 0) else None,
     )
 
     line.append(prefix_icon, style=prefix_style)
