@@ -34,7 +34,7 @@ def test_load_missing_returns_defaults(tmp_path: Path) -> None:
     assert warning is None
     assert cfg.default_output is None
     assert cfg.audio_format == "best"
-    assert cfg.concurrency == 4
+    assert cfg.concurrency == 0
     assert cfg.recovery_pass is True
 
 
@@ -64,6 +64,10 @@ def test_set_config_value_aliases_and_coercion(tmp_path: Path) -> None:
     assert key == "concurrency"
     assert val == 8
 
+    key, val, _ = set_config_value("jobs", "all", cfg_path)
+    assert key == "concurrency"
+    assert val == 0
+
     key, val, _ = set_config_value("archive", "true", cfg_path)
     assert key == "use_archive"
     assert val is True
@@ -82,7 +86,7 @@ def test_corrupted_config_recovers_safely(tmp_path: Path) -> None:
     cfg_path.write_text("{not valid json!!!", encoding="utf-8")
     cfg, warning = load_config(cfg_path)
     assert warning is not None
-    assert cfg.concurrency == 4
+    assert cfg.concurrency == 0
 
 
 def test_partial_invalid_config_preserves_valid_keys(tmp_path: Path) -> None:
@@ -102,7 +106,7 @@ def test_reset_config(tmp_path: Path) -> None:
     cfg_path = tmp_path / "fscdl.json"
     set_config_value("jobs", "12", cfg_path)
     cfg, _ = reset_config(cfg_path)
-    assert cfg.concurrency == 4
+    assert cfg.concurrency == 0
 
 
 def test_unknown_key_raises() -> None:

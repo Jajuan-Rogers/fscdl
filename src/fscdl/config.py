@@ -91,7 +91,7 @@ KEY_ALIASES: dict[str, str] = {
 }
 
 INT_FIELDS = {
-    "concurrency": (1, 32),
+    "concurrency": (0, 512),  # 0 = all playlist tracks in parallel (auto-capped safely for huge playlists)
     "fragment_concurrency": (1, 32),
     "retries": (0, 25),
     "socket_timeout": (5, 300),
@@ -156,7 +156,7 @@ class Config:
     playlist_subfolder: bool = True
     audio_format: str = "best"
     audio_quality: str = "0"
-    concurrency: int = 4
+    concurrency: int = 0
     fragment_concurrency: int = 8
     retries: int = 5
     recovery_pass: bool = True
@@ -222,6 +222,9 @@ def _coerce_value(key: str, raw: Any) -> Any:
         low, high = INT_FIELDS[key]
         if isinstance(raw, bool):
             raise ValueError(f"Expected integer for {key!r}, got {raw!r}")
+        if key == "concurrency" and isinstance(raw, str):
+            if raw.strip().lower() in ("all", "max", "auto", "unlimited"):
+                return 0
         try:
             val = int(raw)
         except (TypeError, ValueError) as exc:

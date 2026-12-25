@@ -11,6 +11,7 @@ from rich.cells import cell_len, set_cell_size
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.panel import Panel
+from rich.progress_bar import ProgressBar
 from rich.table import Table
 from rich.text import Text
 
@@ -31,81 +32,53 @@ TaskPhase = Literal[
 # Smooth braille spinner frames
 _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-# Signature fscdl palette (SoundCloud orange -> amber -> gold)
-_DOWNLOAD_GRADIENT = ((255, 85, 0), (255, 160, 30), (255, 215, 64))
-_OVERALL_GRADIENT = ((0, 200, 255), (0, 230, 150))
-_POST_GRADIENT = ((190, 90, 255), (255, 80, 190))
-_RECOVERY_GRADIENT = ((0, 210, 255), (170, 100, 255))
+# Signature fscdl palette for Rich's built-in ProgressBar (thick '━' track & vivid fills)
+_DOWNLOAD_COLOR = "rgb(249,38,114)"  # Rich's classic vivid magenta/pink bar
+_OVERALL_COLOR = "#00d7ff"
+_POST_COLOR = "#d580ff"
+_RECOVERY_COLOR = "#00e5ff"
 _RETRY_COLOR = "#ffb300"
 _DONE_COLOR = "#00e676"
 _SKIP_COLOR = "#4fc3f7"
 _FAIL_COLOR = "#ff5252"
-_TRACK_EMPTY_COLOR = "#3c3c4c"
+_TRACK_EMPTY_COLOR = "grey23"
 
-
-def _lerp_rgb(stops: tuple[tuple[int, int, int], ...], t: float) -> str:
-    """Interpolate a hex RGB color along two or more color stops."""
-    t = max(0.0, min(1.0, t))
-    if len(stops) == 1:
-        r, g, b = stops[0]
-        return f"#{r:02x}{g:02x}{b:02x}"
-    scaled = t * (len(stops) - 1)
-    idx = min(int(scaled), len(stops) - 2)
-    local_t = scaled - idx
-    r1, g1, b1 = stops[idx]
-    r2, g2, b2 = stops[idx + 1]
-    r = int(r1 + (r2 - r1) * local_t)
-    g = int(g1 + (g2 - g1) * local_t)
-    b = int(b1 + (b2 - b1) * local_t)
-    return f"#{r:02x}{g:02x}{b:02x}"
+_BAR_CONSOLE = Console(force_terminal=True, color_system="truecolor", width=120)
 
 
 def _build_bar(
     ratio: float,
     width: int,
-    gradient: tuple[tuple[int, int, int], ...],
     *,
-    pulse_offset: float | None = None,
-    solid_color: str | None = None,
+    complete_style: str,
+    finished_style: str | None = None,
+    pulse: bool = False,
+    pulse_style: str | None = None,
+    finished: bool = False,
+    animation_time: float | None = None,
 ) -> Text:
-    """Build a smooth colorful single-line Unicode bar of exact cell width."""
+    """Render Rich's built-in chunky ProgressBar onto a single Text line of exact width."""
     width = max(4, width)
     ratio = max(0.0, min(1.0, ratio))
+    pb = ProgressBar(
+        total=100.0,
+        completed=100.0 if finished else (ratio * 100.0),
+        width=width,
+        pulse=pulse,
+        style=_TRACK_EMPTY_COLOR,
+        complete_style=complete_style,
+        finished_style=finished_style or _DONE_COLOR,
+        pulse_style=pulse_style or complete_style,
+        animation_time=animation_time,
+    )
     bar = Text(no_wrap=True, overflow="ignore")
-
-    if pulse_offset is not None:
-        # Indeterminate animated glow for extracting / postprocessing / retrying
-        center = (pulse_offset % 1.0)
-        for i in range(width):
-            pos = i / max(1, width - 1)
-            dist = abs(pos - center)
-            dist = min(dist, 1.0 - dist)
-            if dist < 0.22:
-                color = solid_color or _lerp_rgb(gradient, pos)
-                bar.append("━", style=f"bold {color}")
-            else:
-                bar.append("─", style=_TRACK_EMPTY_COLOR)
-        return bar
-
-    exact_fill = ratio * width
-    full = int(exact_fill)
-    frac = exact_fill - full
-
-    for i in range(full):
-        pos = i / max(1, width - 1)
-        color = solid_color or _lerp_rgb(gradient, pos)
-        bar.append("━", style=color)
-
-    remaining = width - full
-    if remaining > 0 and frac >= 0.35:
-        pos = full / max(1, width - 1)
-        color = solid_color or _lerp_rgb(gradient, pos)
-        bar.append("╸", style=color)
-        remaining -= 1
-
-    if remaining > 0:
-        bar.append("─" * remaining, style=_TRACK_EMPTY_COLOR)
-
+    opts = _BAR_CONSOLE.options.update_width(width)
+    for seg in pb.__rich_console__(_BAR_CONSOLE, opts):
+        if seg.text:
+            bar.append(seg.text, style=seg.style)
+    # Clamp strictly to requested width
+    if cell_len(bar.plain) > width:
+        bar = Text(set_cell_size(bar.plain, width), style=complete_style, no_wrap=True, overflow="ignore")
     return bar
 
 
@@ -244,41 +217,48 @@ def render_single_line_task(
     fixed = 2 + 1 + 1 + cell_len(tail_str) + cell_len(badge_block)
     remaining = max(8, max_w - fixed)
 
-    if max_w >= 90:
-        bar_w = min(28, max(12, remaining // 3 + 6))
-    elif max_w >= 60:
-        bar_w = min(22, max(10, remaining // 3 + 3))
+    if max_w >= 110:
+        bar_w = 40
+    elif max_w >= 80:
+        bar_w = min(40, max(24, remaining // 2 + 6))
+    elif max_w >= 55:
+        bar_w = min(28, max(16, remaining // 2))
     else:
-        bar_w = min(14, max(6, remaining // 3))
+        bar_w = min(16, max(8, remaining // 2))
 
+    # Ensure title always keeps at least a readable slice on narrow terminals
+    bar_w = min(bar_w, max(6, remaining - 8))
     title_w = max(4, remaining - bar_w)
 
     title_display = _fit_text(state.title, title_w)
 
-    # 5) Choose bar style / animation
-    pulse = (time.monotonic() * 1.15) if state.phase in ("extracting", "postprocessing", "retrying", "queued") or (state.phase in ("downloading", "recovering") and not state.total) else None
+    # 5) Render Rich's built-in ProgressBar
+    now = time.monotonic()
+    is_pulse = state.phase in ("extracting", "postprocessing", "retrying", "queued") or (
+        state.phase in ("downloading", "recovering") and not state.total
+    )
 
     if state.phase == "done":
-        bar = _build_bar(1.0, bar_w, _DOWNLOAD_GRADIENT, solid_color=_DONE_COLOR)
+        bar = _build_bar(1.0, bar_w, complete_style=_DONE_COLOR, finished_style=_DONE_COLOR, finished=True)
         tail_style = f"bold {_DONE_COLOR}"
     elif state.phase == "skipped":
-        bar = _build_bar(1.0, bar_w, _DOWNLOAD_GRADIENT, solid_color=_SKIP_COLOR)
+        bar = _build_bar(1.0, bar_w, complete_style=_SKIP_COLOR, finished_style=_SKIP_COLOR, finished=True)
         tail_style = _SKIP_COLOR
     elif state.phase == "failed":
-        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, solid_color=_FAIL_COLOR)
+        bar = _build_bar(state.ratio, bar_w, complete_style=_FAIL_COLOR, finished_style=_FAIL_COLOR)
         tail_style = f"bold {_FAIL_COLOR}"
     elif state.phase == "postprocessing":
-        bar = _build_bar(1.0, bar_w, _POST_GRADIENT, pulse_offset=pulse)
+        bar = _build_bar(1.0, bar_w, complete_style=_POST_COLOR, pulse=True, pulse_style=_POST_COLOR, animation_time=now)
         tail_style = "bold #d580ff"
     elif state.phase == "retrying":
-        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, pulse_offset=pulse, solid_color=_RETRY_COLOR)
+        bar = _build_bar(state.ratio, bar_w, complete_style=_RETRY_COLOR, pulse=True, pulse_style=_RETRY_COLOR, animation_time=now)
         tail_style = f"bold {_RETRY_COLOR}"
     elif state.phase == "recovering" or state.is_recovery:
-        bar = _build_bar(state.ratio, bar_w, _RECOVERY_GRADIENT, pulse_offset=pulse)
+        bar = _build_bar(state.ratio, bar_w, complete_style=_RECOVERY_COLOR, pulse=is_pulse, pulse_style=_RECOVERY_COLOR, animation_time=now)
         tail_style = "bold #00e5ff"
     else:
-        bar = _build_bar(state.ratio, bar_w, _DOWNLOAD_GRADIENT, pulse_offset=pulse)
-        tail_style = "bold #ffd54f"
+        bar = _build_bar(state.ratio, bar_w, complete_style=_DOWNLOAD_COLOR, pulse=is_pulse, pulse_style="#ff9e2c", animation_time=now)
+        tail_style = "bold white"
 
     line.append(f"{icon} ", style=icon_style)
     line.append(title_display, style="bold white" if state.phase not in ("skipped", "failed") else "dim white")
@@ -333,18 +313,25 @@ def render_overall_line(
     prefix_style = f"bold {_DONE_COLOR}" if done_all else ("bold #00e5ff" if is_recovery_pass else "bold #ff7722")
     fixed = cell_len(prefix_icon) + 1 + 1 + cell_len(tail_str)
     remaining = max(8, max_w - fixed)
-    bar_w = min(28, max(8, remaining // 2))
+    if max_w >= 110:
+        bar_w = 40
+    elif max_w >= 80:
+        bar_w = min(40, max(24, remaining // 2 + 4))
+    else:
+        bar_w = min(24, max(8, remaining // 2))
+    bar_w = min(bar_w, max(6, remaining - 6))
     label_w = max(4, remaining - bar_w)
 
     title = f"[recovery] {label}" if is_recovery_pass else label
     title_display = _fit_text(title, label_w)
 
-    gradient = _RECOVERY_GRADIENT if is_recovery_pass else _OVERALL_GRADIENT
+    bar_color = _RECOVERY_COLOR if is_recovery_pass else _OVERALL_COLOR
     bar = _build_bar(
         ratio,
         bar_w,
-        gradient,
-        solid_color=_DONE_COLOR if (done_all and failed == 0) else None,
+        complete_style=bar_color,
+        finished_style=_DONE_COLOR if (done_all and failed == 0) else bar_color,
+        finished=done_all,
     )
 
     line.append(prefix_icon, style=prefix_style)
@@ -377,7 +364,7 @@ class DownloadDisplay:
         collection_title: str = "Downloading",
         quiet: bool = False,
         verbose: bool = False,
-        max_active_rows: int = 6,
+        max_active_rows: int = 12,
     ) -> None:
         self.console = console or Console()
         self.total_items = max(1, total_items)
@@ -582,8 +569,13 @@ class DownloadDisplay:
 
         # Prioritize actively downloading/postprocessing rows first
         active.sort(key=lambda t: (t.phase == "queued", t.updated_at))
-        for state in active[: self.max_active_rows]:
+        term_h = self.console.height or 24
+        visible_rows = max(2, min(self.max_active_rows, term_h - 4))
+        for state in active[:visible_rows]:
             lines.append(render_single_line_task(state, width, frame))
+        hidden = len(active) - visible_rows
+        if hidden > 0:
+            lines.append(Text(f"  … +{hidden} more downloading in parallel", style="dim", no_wrap=True, overflow="crop"))
 
         return Group(*lines)
 
@@ -651,7 +643,9 @@ def print_config_table(console: Console, cfg_dict: dict, cfg_path: str) -> None:
     table.add_column("Value", style="white")
 
     for key, value in cfg_dict.items():
-        if value is None:
+        if key == "concurrency" and value == 0:
+            rendered = "[bold #00e676]all[/] [dim](up to 64 parallel)[/dim]"
+        elif value is None:
             rendered = "[dim]not set[/dim]"
         elif isinstance(value, bool):
             rendered = f"[bold {_DONE_COLOR}]true[/]" if value else "[dim]false[/dim]"

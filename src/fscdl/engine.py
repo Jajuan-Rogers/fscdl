@@ -973,45 +973,58 @@ class DownloadEngine:
 
         # Parallel pass for playlists / collections
         deferred_for_recovery: list[TrackResult] = []
-        workers = max(1, min(self.config.concurrency, len(targets)))
+        auto_parallel_cap = 64
+        if self.config.concurrency <= 0:
+            workers = max(1, min(len(targets), auto_parallel_cap))
+        else:
+            workers = max(1, min(self.config.concurrency, len(targets)))
 
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            future_map = {
-                pool.submit(self._download_single, t, is_playlist=True, is_recovery=False): t
-                for t in targets
-            }
-            for fut in as_completed(future_map):
-                target = future_map[fut]
-                try:
-                    res = fut.result()
-                except Exception as exc:
-                    res = TrackResult(
-                        target=target,
-                        status="failed",
-                        error=clean_error_message(str(exc)),
-                        error_kind="unknown",
-                    )
+        # When launching many tracks simultaneously, keep per-track fragment threads lean
+        # so total open sockets stay fast instead of thrashing SoundCloud CDN.
+        prev_frag_conc = self.config.fragment_concurrency
+        if workers > 12 and prev_frag_conc > 4:
+            self.config.fragment_concurrency = 4
 
-                if res.status == "done":
-                    summary.succeeded += 1
-                    summary.results.append(res)
-                elif res.status == "skipped":
-                    summary.skipped += 1
-                    summary.results.append(res)
-                elif (
-                    self.config.recovery_pass
-                    and res.error_kind not in ("permanent", "cancelled")
-                    and not self._cancel.is_set()
-                ):
-                    deferred_for_recovery.append(res)
-                    if self.display:
-                        self.display.finish_task(target.task_id, "deferred", title=target.display_title, detail=res.error)
-                else:
-                    summary.failed += 1
-                    summary.results.append(res)
-                    summary.failed_items.append((target.display_title, res.error))
-                    if self.display:
-                        self.display.finish_task(target.task_id, "failed", title=target.display_title, detail=res.error)
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                future_map = {
+                    pool.submit(self._download_single, t, is_playlist=True, is_recovery=False): t
+                    for t in targets
+                }
+                for fut in as_completed(future_map):
+                    target = future_map[fut]
+                    try:
+                        res = fut.result()
+                    except Exception as exc:
+                        res = TrackResult(
+                            target=target,
+                            status="failed",
+                            error=clean_error_message(str(exc)),
+                            error_kind="unknown",
+                        )
+
+                    if res.status == "done":
+                        summary.succeeded += 1
+                        summary.results.append(res)
+                    elif res.status == "skipped":
+                        summary.skipped += 1
+                        summary.results.append(res)
+                    elif (
+                        self.config.recovery_pass
+                        and res.error_kind not in ("permanent", "cancelled")
+                        and not self._cancel.is_set()
+                    ):
+                        deferred_for_recovery.append(res)
+                        if self.display:
+                            self.display.finish_task(target.task_id, "deferred", title=target.display_title, detail=res.error)
+                    else:
+                        summary.failed += 1
+                        summary.results.append(res)
+                        summary.failed_items.append((target.display_title, res.error))
+                        if self.display:
+                            self.display.finish_task(target.task_id, "failed", title=target.display_title, detail=res.error)
+        finally:
+            self.config.fragment_concurrency = prev_frag_conc
 
         # Gentle sequential Recovery Pass for stubborn tracks that failed during parallel pass
         if deferred_for_recovery and not self._cancel.is_set():

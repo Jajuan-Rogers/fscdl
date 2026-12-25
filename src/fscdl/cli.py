@@ -83,12 +83,24 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Conversion quality passed to ffmpeg (0 = best VBR, or e.g. 320K).",
     )
+    def _parse_jobs(raw: str) -> int:
+        low = raw.strip().lower()
+        if low in ("all", "max", "auto", "unlimited"):
+            return 0
+        try:
+            val = int(low)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"Expected integer or 'all', got {raw!r}") from exc
+        if val < 0:
+            raise argparse.ArgumentTypeError("Jobs must be >= 0 (use 0 or 'all' for all tracks in parallel).")
+        return val
+
     p_get.add_argument(
         "-j", "--jobs",
         dest="concurrency",
-        type=int,
+        type=_parse_jobs,
         default=None,
-        help="Concurrent track downloads for playlists (default: config value, 4).",
+        help="Concurrent playlist downloads (0 or 'all' = all tracks in parallel, default: all).",
     )
     p_get.add_argument(
         "--fragments",

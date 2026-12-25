@@ -4,8 +4,8 @@
 
 ## Features
 
-- **Single-line Rich `Live` progress bars** — smooth gradient bars that stay strictly on one line using terminal cell-width clamping (even with long, emoji, or CJK track titles and narrow terminals).
-- **Blazing fast** — flat playlist extraction starts downloading immediately, parallel track workers (`-j 4` by default), concurrent HLS fragment downloads (`--fragments 8`), and 10 MB chunked transfers.
+- **Single-line Rich `Live` progress bars** — uses Rich's own chunky `ProgressBar` (up to 40 cells wide, `grey23` thick track, vibrant colors & animated pulse) kept strictly on one line using terminal cell-width clamping (even with long, emoji, or CJK track titles and narrow terminals).
+- **Blazing fast** — flat playlist extraction starts downloading immediately, **all playlist songs download in parallel** by default (`concurrency: 0`, auto-capped safely at 64 workers on huge collections with shared HTTP 429 cooldown + recovery pass), concurrent HLS fragment downloads (`--fragments 8`), and 10 MB chunked transfers.
 - **Built to never drop a download**:
   - Smart error classification (`rate_limit`, `stale_url`, `transient`, `postprocess`, `format`, `permanent`)
   - Exponential backoff + jitter retries with shared HTTP 429 cooldown across workers
@@ -88,7 +88,7 @@ fscdl info https://soundcloud.com/artist/sets/album
   "playlist_subfolder": true,
   "audio_format": "best",
   "audio_quality": "0",
-  "concurrency": 4,
+  "concurrency": 0,
   "fragment_concurrency": 8,
   "retries": 5,
   "recovery_pass": true,
@@ -116,7 +116,7 @@ Override the config path at any time via `FSCDL_CONFIG=/path/to/custom.json`.
 |------|-------------|
 | `-o, --output PATH` | Output directory or exact audio file path |
 | `-f, --format FMT` | `best`, `mp3`, `m4a`, `opus`, `flac`, `wav`, `ogg`, `aac` |
-| `-j, --jobs N` | Parallel track workers for playlists |
+| `-j, --jobs N\|all` | Parallel track workers for playlists (`0` or `all` = all tracks in parallel) |
 | `--fragments N` | Concurrent HLS fragments per track |
 | `--retries N` | Retries per fallback strategy |
 | `--archive / --no-archive` | Skip already-downloaded track IDs instantly |

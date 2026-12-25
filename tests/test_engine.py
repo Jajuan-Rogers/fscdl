@@ -360,3 +360,40 @@ def test_downloaded_filename_strips_bracketed_id_and_captures_artwork(tmp_path: 
     assert res.duration == 215
 
 
+def test_all_playlist_tracks_download_in_parallel(tmp_path: Path) -> None:
+    import threading
+
+    track_count = 8
+    barrier = threading.Barrier(track_count, timeout=3.0)
+
+    def handler(opts: dict[str, Any], url: str, download: bool) -> dict[str, Any]:
+        if not download:
+            return {
+                "_type": "playlist",
+                "title": "Parallel Set",
+                "entries": [
+                    {"id": str(i), "title": f"Track {i}", "uploader": "DJ", "url": f"https://soundcloud.com/dj/t{i}"}
+                    for i in range(track_count)
+                ],
+            }
+        # All 8 workers MUST be active simultaneously to pass the barrier!
+        barrier.wait()
+        slug = url.rsplit("/", 1)[-1]
+        out_file = tmp_path / "Parallel Set" / f"{slug}.m4a"
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"m4a" * 500)
+        return {"id": slug, "title": slug, "uploader": "DJ", "filepath": str(out_file)}
+
+    cfg = Config(concurrency=0, embed_metadata=False, embed_thumbnail=False)
+    engine = DownloadEngine(
+        cfg,
+        output_dir=tmp_path,
+        ydl_factory=lambda o: _FakeYDL(o, handler),
+        ffmpeg_available=False,
+    )
+    summary = engine.download_url("https://soundcloud.com/dj/sets/parallel-set")
+    assert summary.succeeded == track_count
+    assert summary.failed == 0
+
+
+
