@@ -159,10 +159,24 @@ def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
         captured_stems.extend(t.custom_stem for t in targets)
         return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
 
-    monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe)
+    def fake_renamer(targets, *, is_playlist, collection_title, console, collection_artwork_url=None, input_fn=None):
+        assert collection_artwork_url == "https://cdn.example/art.jpg"
+        targets[0].custom_stem = "Fresh Track Name"
+        targets[0].title = "Fresh Track Name"
+        return True
+
+    def fake_probe_with_art(self, url: str):
+        return {
+            "id": "1",
+            "title": "Old Name",
+            "uploader": "Artist",
+            "webpage_url": url,
+            "thumbnail": "https://cdn.example/art.jpg",
+        }
+
+    monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe_with_art)
     monkeypatch.setattr(cli.DownloadEngine, "download_targets", fake_dl_targets)
-    monkeypatch.setattr("builtins.input", lambda _p="": "Fresh Track Name")
-    monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(cli, "rename_targets_interactive", fake_renamer)
 
     assert main(["get", "https://soundcloud.com/artist/old", "-o", str(out_dir), "--rename"]) == 0
     assert captured_stems == ["Fresh Track Name"]

@@ -78,6 +78,7 @@ class TrackTarget:
     entry_id: str | None = None
     extractor: str = ""
     custom_stem: str | None = None
+    artwork_url: str | None = None
 
     @property
     def archive_key(self) -> str | None:
@@ -567,10 +568,12 @@ class DownloadEngine:
                 uploader=uploader,
                 entry_id=str(info.get("id")) if info.get("id") is not None else None,
                 extractor=str(info.get("extractor_key") or info.get("extractor") or "soundcloud"),
+                artwork_url=extract_artwork_url(info),
             )
             return target.display_title, [target], False
 
         playlist_title = info.get("title") or "Playlist"
+        playlist_art = extract_artwork_url(info)
         raw_entries = [e for e in (info.get("entries") or []) if e]
         total = len(raw_entries)
         targets: list[TrackTarget] = []
@@ -592,6 +595,7 @@ class DownloadEngine:
                     playlist_count=total,
                     entry_id=entry_id,
                     extractor=str(entry.get("ie_key") or entry.get("extractor_key") or info.get("extractor_key") or "soundcloud"),
+                    artwork_url=extract_artwork_url(entry) or playlist_art,
                 )
             )
 

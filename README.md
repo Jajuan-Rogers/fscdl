@@ -163,7 +163,7 @@ Override the config path at any time via `FSCDL_CONFIG=/path/to/custom.json`.
 | `--cookies FILE` | Netscape cookies file for Go+/private tracks |
 | `--cookies-from-browser NAME` | Extract cookies from `chrome`, `firefox`, `brave`, etc. |
 | `--failed-file FILE` | Write failed tracks/reasons to a TSV file |
-| `--rename` | Interactively rename single song or playlist tracks before downloading |
+| `--rename` | Interactive renamer (`curses` floating pane with artwork in Kitty; `Live` fallback elsewhere). `Enter` next, `Shift+Enter` skip, `Esc` stop |
 | `--overwrite` | Re-download existing files |
 | `--dry-run` | Probe URL without downloading |
 | `-v, --verbose` | Print skipped tracks and recovery queue updates |

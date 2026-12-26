@@ -22,6 +22,7 @@ from fscdl.config import (
     set_config_value,
 )
 from fscdl.engine import DownloadEngine, resolve_authenticated_likes_url
+from fscdl.renamer import rename_targets_interactive
 from fscdl.ui import (
     DownloadDisplay,
     print_config_table,
@@ -490,69 +491,6 @@ def _show_finished_artwork(summary, console: Console) -> None:
     )
 
 
-def rename_targets_interactive(
-    targets,
-    *,
-    is_playlist: bool,
-    collection_title: str,
-    console: Console,
-    input_fn=None,
-) -> bool:
-    """Interactively prompt the user to rename each track before downloading.
-
-    Returns ``False`` if the user cancelled via Ctrl+C, ``True`` otherwise.
-    """
-    from rich.markup import escape
-
-    from fscdl.utils import AUDIO_EXTENSIONS, sanitize_filename, strip_bracketed_numbers
-
-    if input_fn is None:
-        if not sys.stdin.isatty():
-            console.print("[bold yellow]![/] [yellow]--rename requires an interactive terminal; keeping original titles.[/yellow]")
-            return True
-        input_fn = input
-
-    total = len(targets)
-    if is_playlist and total > 1:
-        console.print(
-            f"[bold #ff9e2c]Rename {total} tracks[/] in [bold white]{escape(collection_title)}[/] "
-            "[dim](Enter = keep original, 'q' = keep remaining & download)[/dim]"
-        )
-    else:
-        console.print("[bold #ff9e2c]Rename track[/] [dim](Enter = keep original)[/dim]")
-
-    try:
-        for idx, target in enumerate(targets, start=1):
-            clean_orig = strip_bracketed_numbers(target.title or target.display_title)
-            label = f"[{idx}/{total}] " if is_playlist and total > 1 else ""
-            shown_artist = f"{target.uploader} - " if (target.uploader and target.uploader.lower() not in clean_orig.lower()) else ""
-            console.print(f"  [dim]{label}[/dim][bold white]{escape(shown_artist + clean_orig)}[/]")
-
-            raw = input_fn("    New title: ").strip()
-            if not raw:
-                continue
-            if is_playlist and total > 1 and raw.lower() == "q":
-                console.print("[dim]  Keeping original titles for remaining tracks.[/dim]")
-                break
-
-            # Strip trailing audio extension if user typed one (e.g. "song.m4a" -> "song")
-            dot = raw.rfind(".")
-            if dot > 0 and raw[dot:].lower() in AUDIO_EXTENSIONS:
-                raw = raw[:dot].strip()
-            if not raw:
-                continue
-
-            safe = sanitize_filename(raw, fallback="track")
-            target.custom_stem = safe
-            target.title = safe
-            console.print(f"    [dim]→ will save as[/dim] [bold #00e676]{escape(safe)}[/]")
-    except (EOFError, KeyboardInterrupt):
-        console.print("\n[bold yellow]![/] Rename cancelled.")
-        return False
-
-    return True
-
-
 def _handle_get(args: argparse.Namespace, console: Console) -> int:
     cfg, warning = ensure_platform_config()
     if warning and not args.quiet:
@@ -682,6 +620,7 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
             targets,
             is_playlist=is_playlist,
             collection_title=collection_title,
+            collection_artwork_url=extract_artwork_url(info),
             console=console,
         ):
             return 130
