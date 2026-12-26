@@ -247,3 +247,62 @@ def test_playlist_view_kitty_icat_renders_once_lerps_and_prints_failures(
     # Initial ratio starts grey (#8a8a96 -> 138;138;150) and updates toward green
     assert "38;2;138;138;150m0" in out
     assert "38;2;0;230;118m" in out
+
+
+def test_playlist_finish_task_deduplicates_by_task_id() -> None:
+    console = Console(width=80, force_terminal=True, color_system="truecolor")
+    display = DownloadDisplay(console=console, total_items=2, collection_title="Two Track Set")
+    display.start_playlist_view("Two Track Set", 2, artwork_url=None, kitty_artwork=False)
+    assert display._playlist_counts_locked() == (0, 2, 2)
+
+    display.register_task("1-a", "Track A")
+    display.finish_task("1-a", "done")
+    # Duplicate completion for the same task_id must NOT double-count!
+    display.finish_task("1-a", "done")
+    display.finish_task("1-a", "skipped")
+    assert display._playlist_counts_locked() == (1, 1, 2)
+
+    display.register_task("2-b", "Track B")
+    display.finish_task("2-b", "done")
+    display.finish_task("2-b", "done")
+    assert display._playlist_counts_locked() == (2, 0, 2)
+
+
+def test_playlist_kitty_does_not_flash_live_before_artwork_loads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import io
+    import subprocess
+
+    from fscdl import artwork
+
+    fake_img = tmp_path / "cover.jpg"
+    fake_img.write_bytes(b"jpg")
+    stdout_buf = io.StringIO()
+    saw_active_during_download: list[bool] = []
+
+    console = Console(file=stdout_buf, width=80, height=24, force_terminal=True, color_system="truecolor")
+    display = DownloadDisplay(console=console, total_items=1, collection_title="probe")
+
+    def fake_dl_art(url, d):
+        saw_active_during_download.append(display.playlist_view_active)
+        return fake_img
+
+    monkeypatch.setattr(artwork, "is_kitty_terminal", lambda: True)
+    monkeypatch.setattr(artwork, "find_icat_command", lambda: ["kitten", "icat"])
+    monkeypatch.setattr(artwork, "download_artwork_temp", fake_dl_art)
+    monkeypatch.setattr(artwork, "_query_cursor_position", lambda: (10, 1))
+    monkeypatch.setattr("fscdl.ui.sys.stdout", stdout_buf)
+
+    def fake_run(cmd, **kwargs):
+        class _Proc:
+            returncode = 0
+
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    with display:
+        assert display.start_playlist_view("Clean Set", 4, artwork_url="https://cdn.example/a.jpg") is True
+    assert saw_active_during_download == [False]
+    assert display._playlist_counts_locked() == (0, 4, 4)

@@ -520,6 +520,9 @@ class DownloadDisplay:
         self._skipped = 0
         self._failed = 0
         self._recovered = 0
+        self._done_ids: set[str] = set()
+        self._skipped_ids: set[str] = set()
+        self._failed_ids: set[str] = set()
         self._is_recovery_pass = False
         self._frame = 0
         self._live: Live | None = None
@@ -527,6 +530,7 @@ class DownloadDisplay:
 
         # Overhauled non-rename playlist progress state
         self._playlist_view_active = False
+        self._preparing_playlist = False
         self._playlist_rendered_kitty = False
         self._playlist_artwork_url: str | None = None
         self._failed_titles: list[str] = []
@@ -535,6 +539,7 @@ class DownloadDisplay:
         self._kitty_top_row = 1
         self._kitty_cursor_row = 1
         self._kitty_title_text = ""
+        self._kitty_last_title_col_0: int | None = None
 
     @property
     def playlist_view_active(self) -> bool:
@@ -599,11 +604,11 @@ class DownloadDisplay:
         left = max(0, total - downloaded - self._failed)
         return downloaded, left, total
 
-    def _draw_kitty_header_locked(self) -> None:
+    def _draw_kitty_header_locked(self, *, force_title: bool = True) -> None:
         term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
         downloaded, left, total = self._playlist_counts_locked()
         fmt_title, _ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off = compute_playlist_block_layout(
-            self.collection_title,
+            self._kitty_title_text or self.collection_title,
             downloaded,
             left,
             img_cols=self._kitty_img_cols,
@@ -616,8 +621,9 @@ class DownloadDisplay:
         text_col_1 = self._kitty_img_cols + 4
 
         out: list[str] = []
-        if title_row >= 1:
+        if title_row >= 1 and (force_title or title_col_0 != self._kitty_last_title_col_0):
             out.append(f"\x1b[{title_row};{text_col_1}H\x1b[K\x1b[{title_row};{title_col_0 + 1}H\x1b[1;97m{fmt_title}\x1b[0m")
+            self._kitty_last_title_col_0 = title_col_0
         if ratio_row >= 1:
             dl_sgr = _hex_to_ansi_fg(downloaded_ratio_color(downloaded, total), bold=True)
             left_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
@@ -635,36 +641,7 @@ class DownloadDisplay:
     def _update_kitty_ratio_locked(self) -> None:
         if not self._playlist_rendered_kitty:
             return
-        term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
-        downloaded, left, total = self._playlist_counts_locked()
-        fmt_title, _ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off = compute_playlist_block_layout(
-            self._kitty_title_text or self.collection_title,
-            downloaded,
-            left,
-            img_cols=self._kitty_img_cols,
-            img_rows=self._kitty_img_rows,
-            term_width=term_w,
-        )
-        title_row = self._kitty_top_row + title_row_off
-        ratio_row = self._kitty_top_row + ratio_row_off
-        text_col_1 = self._kitty_img_cols + 4
-
-        out: list[str] = []
-        if title_row >= 1:
-            out.append(f"\x1b[{title_row};{text_col_1}H\x1b[K\x1b[{title_row};{title_col_0 + 1}H\x1b[1;97m{fmt_title}\x1b[0m")
-        if ratio_row >= 1:
-            dl_sgr = _hex_to_ansi_fg(downloaded_ratio_color(downloaded, total), bold=True)
-            left_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
-            out.append(
-                f"\x1b[{ratio_row};{text_col_1}H\x1b[K\x1b[{ratio_row};{ratio_col_0 + 1}H"
-                f"{dl_sgr}{downloaded}\x1b[2;37m / \x1b[0m{left_sgr}{left}\x1b[0m"
-            )
-        out.append(f"\x1b[{self._kitty_cursor_row};1H")
-        try:
-            sys.stdout.write("".join(out))
-            sys.stdout.flush()
-        except OSError:
-            pass
+        self._draw_kitty_header_locked(force_title=False)
 
     def _print_kitty_line_below_locked(self, content: str) -> None:
         term_h = (self.console.height or shutil.get_terminal_size((80, 24)).lines) or 24
@@ -677,6 +654,7 @@ class DownloadDisplay:
         if row >= term_h:
             self._kitty_top_row -= 1
             self._kitty_cursor_row = term_h
+            self._kitty_last_title_col_0 = None  # scrolled up -> redraw title at new row
         else:
             self._kitty_cursor_row = row + 1
 
@@ -700,12 +678,18 @@ class DownloadDisplay:
             self.is_single = False
             self._playlist_artwork_url = artwork_url
             self._failed_titles = []
+            self._kitty_title_text = ""
+            self._kitty_last_title_col_0 = None
             if self.quiet:
                 return False
-            self._playlist_view_active = True
 
         if not kitty_artwork or not self.console.is_terminal or not artwork_url:
+            with self._lock:
+                self._playlist_view_active = True
             return False
+
+        with self._lock:
+            self._preparing_playlist = True
 
         try:
             from fscdl.artwork import (
@@ -744,6 +728,9 @@ class DownloadDisplay:
                 cursor = _query_cursor_position()
                 if cursor is None:
                     # Without DSR cursor position, restart Live so updates still work cleanly.
+                    with self._lock:
+                        self._preparing_playlist = False
+                        self._playlist_view_active = True
                     if self._use_live:
                         self._live = Live(
                             _LiveViewRenderable(self),
@@ -780,6 +767,9 @@ class DownloadDisplay:
                     timeout=6,
                 )
                 if proc.returncode != 0:
+                    with self._lock:
+                        self._preparing_playlist = False
+                        self._playlist_view_active = True
                     if self._use_live:
                         self._live = Live(
                             _LiveViewRenderable(self),
@@ -792,15 +782,21 @@ class DownloadDisplay:
                     return False
 
                 with self._lock:
+                    self._preparing_playlist = False
+                    self._playlist_view_active = True
                     self._playlist_rendered_kitty = True
                     self._kitty_img_cols = img_cols
                     self._kitty_img_rows = img_rows
                     self._kitty_top_row = cur_row_1based
                     self._kitty_cursor_row = min(term_h, cur_row_1based + img_rows)
-                    self._draw_kitty_header_locked()
+                    self._draw_kitty_header_locked(force_title=True)
                 return True
         except Exception:
             return False
+        finally:
+            with self._lock:
+                self._preparing_playlist = False
+                self._playlist_view_active = True
 
     def set_total(self, total: int, title: str | None = None) -> None:
         with self._lock:
@@ -883,28 +879,39 @@ class DownloadDisplay:
         with self._lock:
             state = self._tasks.pop(task_id, None)
             display_title = title or (state.title if state else task_id)
+            already_counted = (
+                task_id in self._done_ids
+                or task_id in self._skipped_ids
+                or task_id in self._failed_ids
+            )
             if status == "done":
-                self._succeeded += 1
-                if recovered:
-                    self._recovered += 1
+                if not already_counted:
+                    self._done_ids.add(task_id)
+                    self._succeeded += 1
+                    if recovered:
+                        self._recovered += 1
             elif status == "skipped":
-                self._skipped += 1
+                if not already_counted:
+                    self._skipped_ids.add(task_id)
+                    self._skipped += 1
             elif status == "failed":
-                self._failed += 1
-                if self._playlist_view_active:
-                    clean_song = strip_bracketed_numbers(display_title).strip() or display_title
-                    self._failed_titles.append(clean_song)
-                    if self._playlist_rendered_kitty:
-                        term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
-                        fitted_song = _fit_text(clean_song, max(6, term_w - 4))
-                        fail_ansi = f"{_hex_to_ansi_fg(_FAIL_COLOR, bold=True)}{_ICON_XMARK}\x1b[0m \x1b[1;97m{fitted_song}\x1b[0m"
-                        self._print_kitty_line_below_locked(fail_ansi)
-                        self._update_kitty_ratio_locked()
-            if self._playlist_rendered_kitty and status in ("done", "skipped"):
+                if not already_counted:
+                    self._failed_ids.add(task_id)
+                    self._failed += 1
+                    if self._playlist_view_active:
+                        clean_song = strip_bracketed_numbers(display_title).strip() or display_title
+                        self._failed_titles.append(clean_song)
+                        if self._playlist_rendered_kitty:
+                            term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
+                            fitted_song = _fit_text(clean_song, max(6, term_w - 4))
+                            fail_ansi = f"{_hex_to_ansi_fg(_FAIL_COLOR, bold=True)}{_ICON_XMARK}\x1b[0m \x1b[1;97m{fitted_song}\x1b[0m"
+                            self._print_kitty_line_below_locked(fail_ansi)
+                            self._update_kitty_ratio_locked()
+            if self._playlist_rendered_kitty and status in ("done", "skipped") and not already_counted:
                 self._update_kitty_ratio_locked()
             pl_active = self._playlist_view_active
 
-        if self.quiet or pl_active:
+        if self.quiet or pl_active or (already_counted and status in ("done", "skipped", "failed")):
             return
 
         if not self.is_single:
@@ -961,7 +968,12 @@ class DownloadDisplay:
             is_recovery = self._is_recovery_pass
             collection_title = self.collection_title
             pl_active = self._playlist_view_active
+            preparing_pl = self._preparing_playlist
             failed_titles = list(self._failed_titles)
+
+        if preparing_pl:
+            spinner = _SPINNER_FRAMES[frame % len(_SPINNER_FRAMES)]
+            return Text(f"{spinner} Loading playlist…", style="bold #ff7722", no_wrap=True, overflow="crop")
 
         if pl_active:
             downloaded = succeeded + skipped
