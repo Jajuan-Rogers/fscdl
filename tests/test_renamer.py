@@ -282,3 +282,91 @@ def test_streaming_rename_downloads_first_then_backgrounds_rest_and_updates_arti
     assert t1_entry["uploader"] == "Proper DJ"
     assert t1_entry["filename"] == "01 - Proper DJ - Better Midnight.m4a"
 
+
+def test_sync_terminal_cursor_emits_1based_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    buf = io.StringIO()
+    monkeypatch.setattr(renamer.sys, "stdout", buf)
+    renamer._sync_terminal_cursor(10, 14, visible=True)
+    renamer._sync_terminal_cursor(0, 0, visible=False)
+    assert buf.getvalue() == "\x1b[11;15H\x1b[?25h\x1b[1;1H\x1b[?25l"
+
+
+@pytest.mark.skipif(renamer.sys.platform == "win32", reason="POSIX PTY test")
+def test_curses_kitty_restores_cursor_from_artwork_and_deletes_last_char(tmp_path: Path) -> None:
+    import fcntl
+    import os
+    import pty
+    import select
+    import struct
+    import termios
+    import time
+
+    fake_art = tmp_path / "cover.jpg"
+    fake_art.write_bytes(b"jpg")
+
+    pid, master = pty.fork()
+    if pid == 0:
+        os.environ["TERM"] = "xterm-256color"
+        renamer.sys.stdin = os.fdopen(0, "r")
+        renamer.sys.stdout = os.fdopen(1, "w")
+        console = Console(width=80, height=24, force_terminal=True)
+        target = TrackTarget(task_id="1", url="u", title="Abc", uploader="Art", artwork_url="https://cdn.example/c.jpg")
+
+        # Simulate kitten icat moving the physical cursor behind the artwork (row 3, col 20)
+        def _fake_place(icat_cmd, image_path, *, x, y, width, height):
+            renamer.sys.stdout.write("\x1b[3;20H")
+            renamer.sys.stdout.flush()
+            return True
+
+        renamer._kitty_place_image = _fake_place  # type: ignore[assignment]
+        renamer._kitty_clear_images = lambda: None  # type: ignore[assignment]
+
+        seq = iter([
+            KeyEvent("BACKSPACE"),
+            KeyEvent("BACKSPACE"),
+            KeyEvent("BACKSPACE"),
+            KeyEvent("ENTER"),
+        ])
+        renamer._read_key_posix = lambda fd, resize_flag=None, **kw: next(seq)  # type: ignore[assignment]
+        renamer._rename_with_curses_kitty(
+            [target],
+            is_playlist=False,
+            collection_title="Abc",
+            collection_artwork_url=None,
+            icat_cmd=["kitten", "icat"],
+            console=console,
+            art_map_override={"https://cdn.example/c.jpg": fake_art},
+            prefetch_static_art=False,
+        )
+        os._exit(0)
+
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    out = b""
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.1)
+        if not ready:
+            break
+        try:
+            chunk = os.read(master, 8192)
+            if not chunk:
+                break
+            out += chunk
+        except OSError:
+            break
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+    assert os.waitstatus_to_exitcode(status) == 0
+
+    rendered = out.decode("latin-1")
+    # After fake kitten icat jumps to (3, 20), cursor MUST be restored to Title input right after "Abc"
+    assert "\x1b[3;20H" in rendered
+    after_icat = rendered.split("\x1b[3;20H", 1)[1]
+    assert "\x1b[15;12H\x1b[38;5;231;48;5;236mAbc" in after_icat
+    assert "\x1b[15;15H\x1b[?25h" in after_icat
+    # Deleting all 3 characters clears the row completely (never leaves 'A' stuck on screen!)
+    assert "          \x1b[0m\x1b[15;12H\x1b[?25h" in after_icat
+
+

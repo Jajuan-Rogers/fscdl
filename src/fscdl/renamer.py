@@ -505,6 +505,20 @@ def _kitty_place_image(
         return False
 
 
+def _sync_terminal_cursor(row_0: int, col_0: int, *, visible: bool = True) -> None:
+    """Explicitly position (and show/hide) the physical terminal cursor (1-based ANSI).
+
+    ``curses`` tracks its own internal cursor position and does not know that
+    ``kitten icat`` moves the real terminal cursor while writing directly to stdout.
+    """
+    vis_seq = "\x1b[?25h" if visible else "\x1b[?25l"
+    try:
+        sys.stdout.write(f"\x1b[{max(0, row_0) + 1};{max(0, col_0) + 1}H{vis_seq}")
+        sys.stdout.flush()
+    except OSError:
+        pass
+
+
 def _read_key_posix(
     fd: int,
     resize_flag: list[bool] | None = None,
@@ -705,6 +719,7 @@ def _rename_with_curses_kitty(
                 curses.init_pair(6, 48, -1)    # key hint green
                 curses.init_pair(7, 81, -1)    # key hint cyan (active Title)
                 curses.init_pair(8, 221, -1)   # key hint gold
+                input_sgr = "\x1b[38;5;231;48;5;236m"
             else:
                 curses.init_pair(1, curses.COLOR_YELLOW, -1)
                 curses.init_pair(2, curses.COLOR_WHITE, -1)
@@ -714,6 +729,7 @@ def _rename_with_curses_kitty(
                 curses.init_pair(6, curses.COLOR_GREEN, -1)
                 curses.init_pair(7, curses.COLOR_CYAN, -1)
                 curses.init_pair(8, curses.COLOR_YELLOW, -1)
+                input_sgr = "\x1b[37;40m"
 
             c_border = curses.color_pair(1)
             c_artist = curses.color_pair(3) | curses.A_BOLD
@@ -833,11 +849,24 @@ def _rename_with_curses_kitty(
                         iy = (title_box_y if active_field == 0 else artist_box_y) + 1
                         vis, cursor_col = buf.visible_slice(input_w)
                         padded = set_cell_size(vis, input_w)
+                        cx = min(input_x + cursor_col, input_x + input_w - 1)
                         try:
                             stdscr.addstr(iy, input_x, padded, c_input)
-                            stdscr.move(iy, min(input_x + cursor_col, input_x + input_w - 1))
+                            stdscr.move(iy, cx)
                             stdscr.refresh()
                         except curses.error:
+                            pass
+                        # Explicitly repaint the active input row and place the physical
+                        # cursor using 1-based ANSI coordinates so kitten icat cursor drift
+                        # or ncurses relative \b / ECH diffs can never leave stale letters
+                        # or strand the cursor behind the artwork.
+                        try:
+                            sys.stdout.write(
+                                f"\x1b[{iy + 1};{input_x + 1}H{input_sgr}{padded}\x1b[0m"
+                                f"\x1b[{iy + 1};{cx + 1}H\x1b[?25h"
+                            )
+                            sys.stdout.flush()
+                        except OSError:
                             pass
 
                     def _render_fields(refresh: bool = True) -> None:
@@ -865,7 +894,7 @@ def _rename_with_curses_kitty(
                         _draw_rounded_box(stdscr, title_box_y, box_x, 3, box_w, t_attr)
                         _draw_rounded_box(stdscr, artist_box_y, box_x, 3, box_w, a_attr)
 
-                        for field_idx, (buf, by) in enumerate(((title_buf, title_box_y), (artist_buf, artist_box_y))):
+                        for buf, by in ((title_buf, title_box_y), (artist_buf, artist_box_y)):
                             vis, _ = buf.visible_slice(input_w)
                             padded = set_cell_size(vis, input_w)
                             try:
@@ -876,12 +905,14 @@ def _rename_with_curses_kitty(
                         active_buf = title_buf if active_field == 0 else artist_buf
                         active_by = title_box_y if active_field == 0 else artist_box_y
                         _, cursor_col = active_buf.visible_slice(input_w)
+                        active_cx = min(input_x + cursor_col, input_x + input_w - 1)
                         try:
-                            stdscr.move(active_by + 1, min(input_x + cursor_col, input_x + input_w - 1))
+                            stdscr.move(active_by + 1, active_cx)
                         except curses.error:
                             pass
                         if refresh:
                             stdscr.refresh()
+                            _sync_terminal_cursor(active_by + 1, active_cx, visible=True)
 
                     def _render_full_pane() -> None:
                         nonlocal title_label_y, title_box_y, artist_label_y, artist_box_y
@@ -987,7 +1018,17 @@ def _rename_with_curses_kitty(
 
                         if art_rect is not None and art_path is not None:
                             ax, ay, aw, ah = art_rect
+                            try:
+                                sys.stdout.write("\x1b[?25l\x1b7")
+                                sys.stdout.flush()
+                            except OSError:
+                                pass
                             _kitty_place_image(icat_cmd, art_path, x=ax, y=ay, width=aw, height=ah)
+                            try:
+                                sys.stdout.write("\x1b8")
+                                sys.stdout.flush()
+                            except OSError:
+                                pass
 
                         _render_active_input()
 
