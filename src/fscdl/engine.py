@@ -1261,7 +1261,16 @@ class DownloadEngine:
             return summary
 
         if self.display:
-            self.display.set_total(len(targets), collection_title)
+            if is_playlist and not self.dry_run and hasattr(self.display, "start_playlist_view"):
+                pl_art = collection_artwork_url or next((t.artwork_url for t in targets if t.artwork_url), None)
+                self.display.start_playlist_view(
+                    collection_title,
+                    len(targets),
+                    artwork_url=pl_art,
+                    kitty_artwork=self.config.kitty_artwork,
+                )
+            else:
+                self.display.set_total(len(targets), collection_title)
 
         if is_playlist and self.custom_stem and self.display:
             self.display.warn(

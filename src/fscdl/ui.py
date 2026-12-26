@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from rich.cells import cell_len, set_cell_size
@@ -14,7 +20,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from fscdl.utils import format_bytes, format_duration, format_eta, format_speed
+from fscdl.utils import format_bytes, format_duration, format_eta, format_speed, strip_bracketed_numbers
 
 TaskPhase = Literal[
     "queued",
@@ -60,6 +66,114 @@ def _lerp_rgb(stops: tuple[tuple[int, int, int], ...], t: float) -> str:
     g = int(g1 + (g2 - g1) * local_t)
     b = int(b1 + (b2 - b1) * local_t)
     return f"#{r:02x}{g:02x}{b:02x}"
+
+
+# Playlist progress overhaul palette: downloaded lerps grey -> green; left stays green.
+_RATIO_GREY_RGB = (138, 138, 150)
+_RATIO_GREEN_RGB = (0, 230, 118)
+_WS_RE = re.compile(r"\s+")
+
+
+def _hex_to_ansi_fg(hex_color: str, *, bold: bool = False) -> str:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    prefix = "1;" if bold else ""
+    return f"\x1b[{prefix}38;2;{r};{g};{b}m"
+
+
+def downloaded_ratio_color(downloaded: int, total: int) -> str:
+    """Return hex RGB color lerped from grey (0) to green (total)."""
+    t = (downloaded / total) if total > 0 else 0.0
+    return _lerp_rgb((_RATIO_GREY_RGB, _RATIO_GREEN_RGB), t)
+
+
+def format_playlist_title(title: str, max_width: int) -> str:
+    """Clean and format a playlist title for bold header display."""
+    cleaned = strip_bracketed_numbers(title or "Playlist")
+    cleaned = _WS_RE.sub(" ", cleaned).strip()
+    if not cleaned:
+        cleaned = "Playlist"
+    return _fit_text(cleaned, max(4, max_width))
+
+
+def build_playlist_ratio_text(downloaded: int, left: int, total: int) -> Text:
+    """Build styled ``<downloaded> / <left>`` ratio with grey→green lerp on downloaded."""
+    dl_color = downloaded_ratio_color(downloaded, total)
+    ratio = Text(no_wrap=True, overflow="ignore")
+    ratio.append(str(max(0, downloaded)), style=f"bold {dl_color}")
+    ratio.append(" / ", style="dim #7a7a88")
+    ratio.append(str(max(0, left)), style=f"bold {_DONE_COLOR}")
+    return ratio
+
+
+def compute_playlist_block_layout(
+    title: str,
+    downloaded: int,
+    left: int,
+    *,
+    img_cols: int,
+    img_rows: int,
+    term_width: int,
+) -> tuple[str, str, int, int, int, int]:
+    """Compute exact 0-based column offsets and row offsets beside Kitty playlist artwork.
+
+    Returns ``(formatted_title, ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off)``.
+    """
+    text_col_0 = img_cols + 3  # artwork cols + 2-space visual margin + 1-col gap
+    max_text_cols = max(8, term_width - text_col_0 - 1)
+    fmt_title = format_playlist_title(title, max_text_cols)
+    ratio_plain = f"{max(0, downloaded)} / {max(0, left)}"
+
+    title_w = cell_len(fmt_title)
+    ratio_w = cell_len(ratio_plain)
+    block_w = max(title_w, ratio_w)
+
+    title_col_0 = text_col_0 + max(0, (block_w - title_w) // 2)
+    ratio_col_0 = text_col_0 + max(0, (block_w - ratio_w) // 2)
+    title_row_off = max(0, (img_rows - 2) // 2)
+    ratio_row_off = title_row_off + 1
+    return fmt_title, ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off
+
+
+def render_playlist_progress_group(
+    title: str,
+    downloaded: int,
+    left: int,
+    total: int,
+    failed_titles: list[str],
+    *,
+    width: int,
+) -> Group:
+    """Render the clean playlist header, lerped ratio, and any failed tracks (non-Kitty fallback)."""
+    max_w = max(20, width - 2)
+    fmt_title = format_playlist_title(title, max_w)
+    ratio_text = build_playlist_ratio_text(downloaded, left, total)
+
+    title_w = cell_len(fmt_title)
+    ratio_w = cell_len(ratio_text.plain)
+    block_w = max(title_w, ratio_w)
+    title_pad = max(0, (block_w - title_w) // 2)
+    ratio_pad = max(0, (block_w - ratio_w) // 2)
+
+    title_line = Text(no_wrap=True, overflow="ellipsis")
+    if title_pad:
+        title_line.append(" " * title_pad)
+    title_line.append(fmt_title, style="bold white")
+
+    ratio_line = Text(no_wrap=True, overflow="crop")
+    if ratio_pad:
+        ratio_line.append(" " * ratio_pad)
+    ratio_line.append_text(ratio_text)
+
+    lines: list[RenderableType] = [title_line, ratio_line]
+    for song in failed_titles:
+        clean_song = _fit_text(strip_bracketed_numbers(song), max(6, max_w - 2))
+        fail_line = Text(no_wrap=True, overflow="ellipsis")
+        fail_line.append(f"{_ICON_XMARK} ", style=f"bold {_FAIL_COLOR}")
+        fail_line.append(clean_song, style="bold white")
+        lines.append(fail_line)
+
+    return Group(*lines)
 
 
 def _build_bar(
@@ -411,6 +525,25 @@ class DownloadDisplay:
         self._live: Live | None = None
         self._started_at = time.monotonic()
 
+        # Overhauled non-rename playlist progress state
+        self._playlist_view_active = False
+        self._playlist_rendered_kitty = False
+        self._playlist_artwork_url: str | None = None
+        self._failed_titles: list[str] = []
+        self._kitty_img_cols = 12
+        self._kitty_img_rows = 6
+        self._kitty_top_row = 1
+        self._kitty_cursor_row = 1
+        self._kitty_title_text = ""
+
+    @property
+    def playlist_view_active(self) -> bool:
+        return self._playlist_view_active
+
+    @property
+    def playlist_rendered_kitty(self) -> bool:
+        return self._playlist_rendered_kitty
+
     def __enter__(self) -> DownloadDisplay:
         if self._use_live:
             self._live = Live(
@@ -424,15 +557,250 @@ class DownloadDisplay:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
+        if self._playlist_rendered_kitty:
+            with self._lock:
+                self._update_kitty_ratio_locked()
+                try:
+                    sys.stdout.write("\x1b[0m")
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+            return
+
         if self._live is not None:
             try:
                 self._live.stop()
             finally:
                 self._live = None
 
+        if self._playlist_view_active and not self.quiet:
+            with self._lock:
+                downloaded, left, total = self._playlist_counts_locked()
+                failed_titles = list(self._failed_titles)
+                title = self.collection_title
+            self.console.print(
+                render_playlist_progress_group(
+                    title,
+                    downloaded,
+                    left,
+                    total,
+                    failed_titles,
+                    width=self.console.width or 80,
+                )
+            )
+
     @property
     def elapsed(self) -> float:
         return max(0.0, time.monotonic() - self._started_at)
+
+    def _playlist_counts_locked(self) -> tuple[int, int, int]:
+        downloaded = self._succeeded + self._skipped
+        total = max(self.total_items, downloaded + self._failed)
+        left = max(0, total - downloaded - self._failed)
+        return downloaded, left, total
+
+    def _draw_kitty_header_locked(self) -> None:
+        term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
+        downloaded, left, total = self._playlist_counts_locked()
+        fmt_title, _ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off = compute_playlist_block_layout(
+            self.collection_title,
+            downloaded,
+            left,
+            img_cols=self._kitty_img_cols,
+            img_rows=self._kitty_img_rows,
+            term_width=term_w,
+        )
+        self._kitty_title_text = fmt_title
+        title_row = self._kitty_top_row + title_row_off
+        ratio_row = self._kitty_top_row + ratio_row_off
+        text_col_1 = self._kitty_img_cols + 4
+
+        out: list[str] = []
+        if title_row >= 1:
+            out.append(f"\x1b[{title_row};{text_col_1}H\x1b[K\x1b[{title_row};{title_col_0 + 1}H\x1b[1;97m{fmt_title}\x1b[0m")
+        if ratio_row >= 1:
+            dl_sgr = _hex_to_ansi_fg(downloaded_ratio_color(downloaded, total), bold=True)
+            left_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
+            out.append(
+                f"\x1b[{ratio_row};{text_col_1}H\x1b[K\x1b[{ratio_row};{ratio_col_0 + 1}H"
+                f"{dl_sgr}{downloaded}\x1b[2;37m / \x1b[0m{left_sgr}{left}\x1b[0m"
+            )
+        out.append(f"\x1b[{self._kitty_cursor_row};1H")
+        try:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+        except OSError:
+            pass
+
+    def _update_kitty_ratio_locked(self) -> None:
+        if not self._playlist_rendered_kitty:
+            return
+        term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
+        downloaded, left, total = self._playlist_counts_locked()
+        fmt_title, _ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off = compute_playlist_block_layout(
+            self._kitty_title_text or self.collection_title,
+            downloaded,
+            left,
+            img_cols=self._kitty_img_cols,
+            img_rows=self._kitty_img_rows,
+            term_width=term_w,
+        )
+        title_row = self._kitty_top_row + title_row_off
+        ratio_row = self._kitty_top_row + ratio_row_off
+        text_col_1 = self._kitty_img_cols + 4
+
+        out: list[str] = []
+        if title_row >= 1:
+            out.append(f"\x1b[{title_row};{text_col_1}H\x1b[K\x1b[{title_row};{title_col_0 + 1}H\x1b[1;97m{fmt_title}\x1b[0m")
+        if ratio_row >= 1:
+            dl_sgr = _hex_to_ansi_fg(downloaded_ratio_color(downloaded, total), bold=True)
+            left_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
+            out.append(
+                f"\x1b[{ratio_row};{text_col_1}H\x1b[K\x1b[{ratio_row};{ratio_col_0 + 1}H"
+                f"{dl_sgr}{downloaded}\x1b[2;37m / \x1b[0m{left_sgr}{left}\x1b[0m"
+            )
+        out.append(f"\x1b[{self._kitty_cursor_row};1H")
+        try:
+            sys.stdout.write("".join(out))
+            sys.stdout.flush()
+        except OSError:
+            pass
+
+    def _print_kitty_line_below_locked(self, content: str) -> None:
+        term_h = (self.console.height or shutil.get_terminal_size((80, 24)).lines) or 24
+        row = min(term_h, self._kitty_cursor_row)
+        try:
+            sys.stdout.write(f"\x1b[{row};1H\x1b[K{content}\r\n")
+            sys.stdout.flush()
+        except OSError:
+            return
+        if row >= term_h:
+            self._kitty_top_row -= 1
+            self._kitty_cursor_row = term_h
+        else:
+            self._kitty_cursor_row = row + 1
+
+    def start_playlist_view(
+        self,
+        title: str,
+        total: int,
+        *,
+        artwork_url: str | None = None,
+        kitty_artwork: bool = True,
+    ) -> bool:
+        """Activate the minimal playlist download view (artwork + bold title + lerped ratio).
+
+        Uses direct zero-flicker ``kitten icat`` placement + in-place ANSI updates
+        when running in Kitty with artwork available; otherwise renders cleanly
+        inside ``Rich Live`` without cover art.
+        """
+        with self._lock:
+            self.collection_title = title
+            self.total_items = max(1, total)
+            self.is_single = False
+            self._playlist_artwork_url = artwork_url
+            self._failed_titles = []
+            if self.quiet:
+                return False
+            self._playlist_view_active = True
+
+        if not kitty_artwork or not self.console.is_terminal or not artwork_url:
+            return False
+
+        try:
+            from fscdl.artwork import (
+                DEFAULT_ARTWORK_COLS,
+                DEFAULT_ARTWORK_ROWS,
+                _query_cursor_position,
+                download_artwork_temp,
+                find_icat_command,
+                is_kitty_terminal,
+            )
+
+            if not is_kitty_terminal():
+                return False
+            icat_cmd = find_icat_command()
+            if not icat_cmd:
+                return False
+
+            # Download cover art BEFORE tearing down Live so startup looks crisp & instant.
+            with tempfile.TemporaryDirectory(prefix="fscdl-pl-art-") as tmpdir:
+                img_file = download_artwork_temp(artwork_url, Path(tmpdir))
+                if img_file is None or not img_file.exists():
+                    return False
+
+                # Stop Live cleanly so it never overwrites the Kitty image region.
+                if self._live is not None:
+                    try:
+                        self._live.stop()
+                    finally:
+                        self._live = None
+
+                img_cols = DEFAULT_ARTWORK_COLS
+                img_rows = DEFAULT_ARTWORK_ROWS
+                sys.stdout.write("\n" * img_rows + f"\x1b[{img_rows}A\r")
+                sys.stdout.flush()
+
+                cursor = _query_cursor_position()
+                if cursor is None:
+                    # Without DSR cursor position, restart Live so updates still work cleanly.
+                    if self._use_live:
+                        self._live = Live(
+                            _LiveViewRenderable(self),
+                            console=self.console,
+                            refresh_per_second=12,
+                            transient=True,
+                            vertical_overflow="crop",
+                        )
+                        self._live.start()
+                    return False
+
+                cur_row_1based, _ = cursor
+                term_h = (self.console.height or shutil.get_terminal_size((80, 24)).lines) or 24
+                if cur_row_1based + img_rows > term_h:
+                    overflow = (cur_row_1based + img_rows) - term_h
+                    sys.stdout.write(f"\x1b[{term_h};1H" + ("\n" * overflow))
+                    sys.stdout.flush()
+                    cur_row_1based = max(1, cur_row_1based - overflow)
+                top_row_0based = max(0, cur_row_1based - 1)
+                cmd = [
+                    *icat_cmd,
+                    "--transfer-mode=stream",
+                    "--stdin=no",
+                    "--align=left",
+                    "--scale-up",
+                    f"--place={img_cols}x{img_rows}@0x{top_row_0based}",
+                    str(img_file),
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                    timeout=6,
+                )
+                if proc.returncode != 0:
+                    if self._use_live:
+                        self._live = Live(
+                            _LiveViewRenderable(self),
+                            console=self.console,
+                            refresh_per_second=12,
+                            transient=True,
+                            vertical_overflow="crop",
+                        )
+                        self._live.start()
+                    return False
+
+                with self._lock:
+                    self._playlist_rendered_kitty = True
+                    self._kitty_img_cols = img_cols
+                    self._kitty_img_rows = img_rows
+                    self._kitty_top_row = cur_row_1based
+                    self._kitty_cursor_row = min(term_h, cur_row_1based + img_rows)
+                    self._draw_kitty_header_locked()
+                return True
+        except Exception:
+            return False
 
     def set_total(self, total: int, title: str | None = None) -> None:
         with self._lock:
@@ -440,11 +808,14 @@ class DownloadDisplay:
             self.is_single = self.total_items <= 1
             if title:
                 self.collection_title = title
+            if self._playlist_rendered_kitty:
+                self._update_kitty_ratio_locked()
 
     def set_recovery_pass(self, active: bool) -> None:
         with self._lock:
             self._is_recovery_pass = active
-        if active and not self.quiet:
+            pl_active = self._playlist_view_active
+        if active and not self.quiet and not pl_active:
             self.print_event("cyan", "↻", "Starting recovery pass for failed tracks…")
 
     def register_task(self, task_id: str, title: str, *, is_recovery: bool = False) -> None:
@@ -520,9 +891,20 @@ class DownloadDisplay:
                 self._skipped += 1
             elif status == "failed":
                 self._failed += 1
-            # "deferred" means failed in pass 1, queued for recovery pass — don't increment final counters yet.
+                if self._playlist_view_active:
+                    clean_song = strip_bracketed_numbers(display_title).strip() or display_title
+                    self._failed_titles.append(clean_song)
+                    if self._playlist_rendered_kitty:
+                        term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
+                        fitted_song = _fit_text(clean_song, max(6, term_w - 4))
+                        fail_ansi = f"{_hex_to_ansi_fg(_FAIL_COLOR, bold=True)}{_ICON_XMARK}\x1b[0m \x1b[1;97m{fitted_song}\x1b[0m"
+                        self._print_kitty_line_below_locked(fail_ansi)
+                        self._update_kitty_ratio_locked()
+            if self._playlist_rendered_kitty and status in ("done", "skipped"):
+                self._update_kitty_ratio_locked()
+            pl_active = self._playlist_view_active
 
-        if self.quiet:
+        if self.quiet or pl_active:
             return
 
         if not self.is_single:
@@ -550,12 +932,18 @@ class DownloadDisplay:
 
     def print_event(self, color: str, icon: str, message: str) -> None:
         """Print a single status line cleanly above the Live region (or normally if non-TTY)."""
+        with self._lock:
+            if self._playlist_rendered_kitty:
+                plain_msg = re.sub(r"\[/?[^\]]+\]", "", message)
+                self._print_kitty_line_below_locked(f"\x1b[1m{icon}\x1b[0m {plain_msg}")
+                self._update_kitty_ratio_locked()
+                return
         line = f"[bold {color}]{icon}[/] {message}"
         target = self._live.console if self._live is not None else self.console
         target.print(line, no_wrap=True, overflow="ellipsis")
 
     def warn(self, message: str) -> None:
-        if not self.quiet:
+        if not self.quiet and not self._playlist_view_active:
             self.print_event(_RETRY_COLOR, "!", message)
 
     def render(self) -> RenderableType:
@@ -572,6 +960,21 @@ class DownloadDisplay:
             is_single = self.is_single
             is_recovery = self._is_recovery_pass
             collection_title = self.collection_title
+            pl_active = self._playlist_view_active
+            failed_titles = list(self._failed_titles)
+
+        if pl_active:
+            downloaded = succeeded + skipped
+            eff_total = max(total, downloaded + failed)
+            left = max(0, eff_total - downloaded - failed)
+            return render_playlist_progress_group(
+                collection_title,
+                downloaded,
+                left,
+                eff_total,
+                failed_titles,
+                width=width,
+            )
 
         if is_single:
             if active:

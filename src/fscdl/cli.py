@@ -719,20 +719,21 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
         fail_lines = [f"{name}\t{reason}" for name, reason in summary.failed_items]
         fail_path.write_text("\n".join(fail_lines) + "\n", encoding="utf-8")
 
-    if cfg.kitty_artwork and not args.quiet and not args.dry_run:
+    if cfg.kitty_artwork and not args.quiet and not args.dry_run and not display.playlist_rendered_kitty and not display.playlist_view_active:
         _show_finished_artwork(summary, console)
 
-    print_summary(
-        console,
-        succeeded=summary.succeeded,
-        skipped=summary.skipped,
-        failed=summary.failed,
-        recovered=summary.recovered,
-        elapsed=summary.elapsed,
-        output_dir=str(summary.output_dir),
-        failed_items=summary.failed_items,
-        quiet=args.quiet,
-    )
+    if not display.playlist_view_active:
+        print_summary(
+            console,
+            succeeded=summary.succeeded,
+            skipped=summary.skipped,
+            failed=summary.failed,
+            recovered=summary.recovered,
+            elapsed=summary.elapsed,
+            output_dir=str(summary.output_dir),
+            failed_items=summary.failed_items,
+            quiet=args.quiet,
+        )
     return summary.exit_code
 
 
