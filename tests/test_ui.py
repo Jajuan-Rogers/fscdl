@@ -123,8 +123,8 @@ def test_playlist_ratio_color_lerps_grey_to_green() -> None:
     assert int(c10[1:3], 16) < int(c5[1:3], 16) < int(c0[1:3], 16)
     assert int(c0[3:5], 16) < int(c5[3:5], 16) < int(c10[3:5], 16)
 
-    ratio = build_playlist_ratio_text(3, 7, 10)
-    assert ratio.plain == "3 / 7"
+    ratio = build_playlist_ratio_text(3, 10)
+    assert ratio.plain == "3 / 10"
     assert downloaded_ratio_color(3, 10) in str(ratio.spans[0].style)
     assert "#00e676" in str(ratio.spans[-1].style)
 
@@ -170,7 +170,6 @@ def test_playlist_progress_group_non_kitty_and_failures() -> None:
     grp = render_playlist_progress_group(
         "My Cool Playlist",
         2,
-        0,
         3,
         ["Broken Song [987654]"],
         width=80,
@@ -179,7 +178,7 @@ def test_playlist_progress_group_non_kitty_and_failures() -> None:
         console.print(grp)
     out = cap.get()
     assert "My Cool Playlist" in out
-    assert "2" in out and "0" in out
+    assert "2" in out and "3" in out
     assert "\uf00d" in out
     assert "Broken Song" in out
     assert "[987654]" not in out
@@ -247,6 +246,11 @@ def test_playlist_view_kitty_icat_renders_once_lerps_and_prints_failures(
     # Initial ratio starts grey (#8a8a96 -> 138;138;150) and updates toward green
     assert "38;2;138;138;150m0" in out
     assert "38;2;0;230;118m" in out
+    import re
+    ratios = re.findall(r"(\d+)\x1b\[2;37m / \x1b\[0m\x1b\[1;38;2;0;230;118m(\d+)", out)
+    assert ratios[0] == ("0", "2")
+    assert all(r[1] == "2" for r in ratios)
+    assert ratios[-1] == ("1", "2")
 
 
 def test_playlist_finish_task_deduplicates_by_task_id() -> None:

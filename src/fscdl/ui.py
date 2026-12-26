@@ -96,20 +96,20 @@ def format_playlist_title(title: str, max_width: int) -> str:
     return _fit_text(cleaned, max(4, max_width))
 
 
-def build_playlist_ratio_text(downloaded: int, left: int, total: int) -> Text:
-    """Build styled ``<downloaded> / <left>`` ratio with grey→green lerp on downloaded."""
+def build_playlist_ratio_text(downloaded: int, total: int) -> Text:
+    """Build styled ``<downloaded> / <total>`` ratio with grey→green lerp on downloaded."""
     dl_color = downloaded_ratio_color(downloaded, total)
     ratio = Text(no_wrap=True, overflow="ignore")
     ratio.append(str(max(0, downloaded)), style=f"bold {dl_color}")
     ratio.append(" / ", style="dim #7a7a88")
-    ratio.append(str(max(0, left)), style=f"bold {_DONE_COLOR}")
+    ratio.append(str(max(0, total)), style=f"bold {_DONE_COLOR}")
     return ratio
 
 
 def compute_playlist_block_layout(
     title: str,
     downloaded: int,
-    left: int,
+    total: int,
     *,
     img_cols: int,
     img_rows: int,
@@ -122,7 +122,7 @@ def compute_playlist_block_layout(
     text_col_0 = img_cols + 3  # artwork cols + 2-space visual margin + 1-col gap
     max_text_cols = max(8, term_width - text_col_0 - 1)
     fmt_title = format_playlist_title(title, max_text_cols)
-    ratio_plain = f"{max(0, downloaded)} / {max(0, left)}"
+    ratio_plain = f"{max(0, downloaded)} / {max(0, total)}"
 
     title_w = cell_len(fmt_title)
     ratio_w = cell_len(ratio_plain)
@@ -138,7 +138,6 @@ def compute_playlist_block_layout(
 def render_playlist_progress_group(
     title: str,
     downloaded: int,
-    left: int,
     total: int,
     failed_titles: list[str],
     *,
@@ -147,7 +146,7 @@ def render_playlist_progress_group(
     """Render the clean playlist header, lerped ratio, and any failed tracks (non-Kitty fallback)."""
     max_w = max(20, width - 2)
     fmt_title = format_playlist_title(title, max_w)
-    ratio_text = build_playlist_ratio_text(downloaded, left, total)
+    ratio_text = build_playlist_ratio_text(downloaded, total)
 
     title_w = cell_len(fmt_title)
     ratio_w = cell_len(ratio_text.plain)
@@ -580,14 +579,13 @@ class DownloadDisplay:
 
         if self._playlist_view_active and not self.quiet:
             with self._lock:
-                downloaded, left, total = self._playlist_counts_locked()
+                downloaded, _left, total = self._playlist_counts_locked()
                 failed_titles = list(self._failed_titles)
                 title = self.collection_title
             self.console.print(
                 render_playlist_progress_group(
                     title,
                     downloaded,
-                    left,
                     total,
                     failed_titles,
                     width=self.console.width or 80,
@@ -606,11 +604,11 @@ class DownloadDisplay:
 
     def _draw_kitty_header_locked(self, *, force_title: bool = True) -> None:
         term_w = (self.console.width or shutil.get_terminal_size((80, 24)).columns) or 80
-        downloaded, left, total = self._playlist_counts_locked()
+        downloaded, _left, total = self._playlist_counts_locked()
         fmt_title, _ratio_plain, title_col_0, ratio_col_0, title_row_off, ratio_row_off = compute_playlist_block_layout(
             self._kitty_title_text or self.collection_title,
             downloaded,
-            left,
+            total,
             img_cols=self._kitty_img_cols,
             img_rows=self._kitty_img_rows,
             term_width=term_w,
@@ -626,10 +624,10 @@ class DownloadDisplay:
             self._kitty_last_title_col_0 = title_col_0
         if ratio_row >= 1:
             dl_sgr = _hex_to_ansi_fg(downloaded_ratio_color(downloaded, total), bold=True)
-            left_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
+            total_sgr = _hex_to_ansi_fg(_DONE_COLOR, bold=True)
             out.append(
                 f"\x1b[{ratio_row};{text_col_1}H\x1b[K\x1b[{ratio_row};{ratio_col_0 + 1}H"
-                f"{dl_sgr}{downloaded}\x1b[2;37m / \x1b[0m{left_sgr}{left}\x1b[0m"
+                f"{dl_sgr}{downloaded}\x1b[2;37m / \x1b[0m{total_sgr}{total}\x1b[0m"
             )
         out.append(f"\x1b[{self._kitty_cursor_row};1H")
         try:
@@ -978,11 +976,9 @@ class DownloadDisplay:
         if pl_active:
             downloaded = succeeded + skipped
             eff_total = max(total, downloaded + failed)
-            left = max(0, eff_total - downloaded - failed)
             return render_playlist_progress_group(
                 collection_title,
                 downloaded,
-                left,
                 eff_total,
                 failed_titles,
                 width=width,
