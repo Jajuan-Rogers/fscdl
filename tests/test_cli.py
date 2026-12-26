@@ -151,19 +151,8 @@ def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
     out_dir.mkdir()
 
     captured_stems: list[str | None] = []
-
-    def fake_probe(self, url: str):
-        return {"id": "1", "title": "Old Name", "uploader": "Artist", "webpage_url": url}
-
-    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None, **kwargs):
-        captured_stems.extend(t.custom_stem for t in targets)
-        return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
-
-    def fake_renamer(targets, *, is_playlist, collection_title, console, collection_artwork_url=None, input_fn=None):
-        assert collection_artwork_url == "https://cdn.example/art.jpg"
-        targets[0].custom_stem = "Fresh Track Name"
-        targets[0].title = "Fresh Track Name"
-        return True
+    stream_called = False
+    dry_called = False
 
     def fake_probe_with_art(self, url: str):
         return {
@@ -174,11 +163,39 @@ def test_cli_get_with_rename_flag(monkeypatch: pytest.MonkeyPatch, tmp_path: Pat
             "thumbnail": "https://cdn.example/art.jpg",
         }
 
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, collection_artwork_url=None, **kwargs):
+        captured_stems.extend(t.custom_stem for t in targets)
+        return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
+
+    def fake_renamer(targets, *, is_playlist, collection_title, console, collection_artwork_url=None, input_fn=None):
+        nonlocal dry_called
+        dry_called = True
+        assert collection_artwork_url == "https://cdn.example/art.jpg"
+        targets[0].custom_stem = "Fresh Track Name"
+        targets[0].title = "Fresh Track Name"
+        return True
+
+    def fake_stream_renamer(engine, targets, *, is_playlist, collection_title, console, collection_artwork_url=None, **kwargs):
+        nonlocal stream_called
+        stream_called = True
+        assert collection_artwork_url == "https://cdn.example/art.jpg"
+        return RunSummary(output_dir=engine.output_dir, succeeded=len(targets)), False
+
     monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe_with_art)
     monkeypatch.setattr(cli.DownloadEngine, "download_targets", fake_dl_targets)
     monkeypatch.setattr(cli, "rename_targets_interactive", fake_renamer)
+    monkeypatch.setattr(cli, "rename_targets_with_downloads", fake_stream_renamer)
 
+    # Normal --rename uses streaming download-while-renaming pipeline
     assert main(["get", "https://soundcloud.com/artist/old", "-o", str(out_dir), "--rename"]) == 0
+    assert stream_called is True
+    assert dry_called is False
+
+    # --dry-run --rename uses pre-download interactive renamer without downloading
+    stream_called = False
+    assert main(["get", "https://soundcloud.com/artist/old", "-o", str(out_dir), "--rename", "--dry-run"]) == 0
+    assert dry_called is True
+    assert stream_called is False
     assert captured_stems == ["Fresh Track Name"]
 
 

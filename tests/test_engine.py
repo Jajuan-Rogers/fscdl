@@ -490,6 +490,85 @@ def test_resolve_authenticated_likes_url(monkeypatch) -> None:
         assert "super-secret-tok" not in str(exc)
 
 
+def test_apply_track_rename_updates_file_prefix_collision_and_metadata(monkeypatch, tmp_path: Path) -> None:
+    import subprocess
 
+    from fscdl.engine import TrackResult, TrackTarget, update_audio_metadata
 
+    pl_dir = tmp_path / "My Set"
+    pl_dir.mkdir()
+    orig_file = pl_dir / "01 - ALLCAPS - Song Name.m4a"
+    orig_file.write_bytes(b"audio-bytes" * 200)
 
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(list(cmd))
+        # Simulate ffmpeg writing output temp file
+        Path(cmd[-1]).write_bytes(b"tagged-bytes" * 200)
+
+        class _Proc:
+            returncode = 0
+
+        return _Proc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    cfg = Config(playlist_subfolder=True, overwrite=False)
+    engine = DownloadEngine(cfg, output_dir=tmp_path, ffmpeg_available=True)
+
+    target = TrackTarget(
+        task_id="1",
+        url="https://soundcloud.com/allcaps/song",
+        title="Song Name",
+        uploader="ALLCAPS",
+        playlist_index=1,
+        playlist_title="My Set",
+        playlist_count=10,
+    )
+    res = TrackResult(target=target, status="done", filepath=str(orig_file))
+
+    # Change ONLY artist (fixing ALL-CAPS) -> filename, target, and metadata tags all update!
+    engine.apply_track_rename(res, new_title="Song Name", new_artist="Proper Artist", is_playlist=True)
+    expected = pl_dir / "01 - Proper Artist - Song Name.m4a"
+    assert res.filepath == str(expected)
+    assert expected.exists()
+    assert not orig_file.exists()
+    assert target.uploader == "Proper Artist"
+    assert target.title == "Song Name"
+    assert target.custom_stem == "Proper Artist - Song Name"
+    assert len(seen_cmds) == 1
+    cmd = seen_cmds[0]
+    assert "-c" in cmd and "copy" in cmd
+    assert "title=Song Name" in cmd
+    assert "artist=Proper Artist" in cmd
+    assert expected.read_bytes() == b"tagged-bytes" * 200
+
+    # No-op when nothing changed -> zero ffmpeg work
+    seen_cmds.clear()
+    engine.apply_track_rename(res, new_title="Song Name", new_artist="Proper Artist", is_playlist=True)
+    assert seen_cmds == []
+
+    # Collision safety when renaming to an existing track name
+    existing = pl_dir / "02 - New Artist - Hit.m4a"
+    existing.write_bytes(b"other-song" * 200)
+    t2_file = pl_dir / "02 - Old - Track.m4a"
+    t2_file.write_bytes(b"my-song" * 200)
+    t2 = TrackTarget(task_id="2", url="u2", title="Track", uploader="Old", playlist_index=2, playlist_count=10)
+    r2 = TrackResult(target=t2, status="done", filepath=str(t2_file))
+    engine.ffmpeg_available = False
+    engine.apply_track_rename(r2, new_title="Hit.m4a", new_artist="New Artist", is_playlist=True)
+    assert Path(r2.filepath).name == "02 - New Artist - Hit (2).m4a"
+    assert existing.read_bytes() == b"other-song" * 200
+    assert Path(r2.filepath).read_bytes() == b"my-song" * 200
+
+    # Failed ffmpeg tag update leaves original audio file intact
+    def fake_fail(cmd, **kwargs):
+        class _Fail:
+            returncode = 1
+
+        return _Fail()
+
+    monkeypatch.setattr(subprocess, "run", fake_fail)
+    assert update_audio_metadata(existing, title="X", artist="Y", ffmpeg_available=True) is False
+    assert existing.read_bytes() == b"other-song" * 200

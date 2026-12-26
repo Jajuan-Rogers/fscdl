@@ -22,7 +22,7 @@ from fscdl.config import (
     set_config_value,
 )
 from fscdl.engine import DownloadEngine, resolve_authenticated_likes_url
-from fscdl.renamer import rename_targets_interactive
+from fscdl.renamer import rename_targets_interactive, rename_targets_with_downloads
 from fscdl.ui import (
     DownloadDisplay,
     print_config_table,
@@ -184,7 +184,7 @@ def _add_download_options(parser: argparse.ArgumentParser) -> None:
         "--rename",
         action="store_true",
         default=False,
-        help="Interactively rename track(s) before downloading (works for single songs and playlists).",
+        help="Download track 1 first, download the rest in the background, and interactively edit title & artist.",
     )
     parser.add_argument(
         "--overwrite",
@@ -616,23 +616,70 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
                 return 0
             targets = missing
 
-        if getattr(args, "rename", False) and not rename_targets_interactive(
-            targets,
-            is_playlist=is_playlist,
-            collection_title=collection_title,
-            collection_artwork_url=extract_artwork_url(info),
-            console=console,
-        ):
-            return 130
-        pre_resolved = (
-            collection_title,
-            targets,
-            is_playlist,
-            extract_artwork_url(info),
-            pl_url,
-            pl_id,
-            existing_folder,
-        )
+        if getattr(args, "rename", False):
+            if args.dry_run:
+                if not rename_targets_interactive(
+                    targets,
+                    is_playlist=is_playlist,
+                    collection_title=collection_title,
+                    collection_artwork_url=extract_artwork_url(info),
+                    console=console,
+                ):
+                    return 130
+                pre_resolved = (
+                    collection_title,
+                    targets,
+                    is_playlist,
+                    extract_artwork_url(info),
+                    pl_url,
+                    pl_id,
+                    existing_folder,
+                )
+            else:
+                summary, interrupted = rename_targets_with_downloads(
+                    engine,
+                    targets,
+                    is_playlist=is_playlist,
+                    collection_title=collection_title,
+                    console=console,
+                    display=display,
+                    collection_artwork_url=extract_artwork_url(info),
+                    playlist_url=pl_url,
+                    playlist_id=pl_id,
+                    target_folder_override=existing_folder,
+                )
+                if interrupted:
+                    console.print("[bold yellow]![/] Download interrupted — partial files kept for resume.")
+                    return 130
+                if args.failed_file and summary.failed_items:
+                    fail_path = Path(args.failed_file).expanduser()
+                    fail_path.parent.mkdir(parents=True, exist_ok=True)
+                    fail_lines = [f"{name}\t{reason}" for name, reason in summary.failed_items]
+                    fail_path.write_text("\n".join(fail_lines) + "\n", encoding="utf-8")
+                if cfg.kitty_artwork and not args.quiet:
+                    _show_finished_artwork(summary, console)
+                print_summary(
+                    console,
+                    succeeded=summary.succeeded,
+                    skipped=summary.skipped,
+                    failed=summary.failed,
+                    recovered=summary.recovered,
+                    elapsed=summary.elapsed,
+                    output_dir=str(summary.output_dir),
+                    failed_items=summary.failed_items,
+                    quiet=args.quiet,
+                )
+                return summary.exit_code
+        else:
+            pre_resolved = (
+                collection_title,
+                targets,
+                is_playlist,
+                extract_artwork_url(info),
+                pl_url,
+                pl_id,
+                existing_folder,
+            )
 
     # Clean Ctrl+C handling: signal workers, restore terminal cleanly
     interrupted = False

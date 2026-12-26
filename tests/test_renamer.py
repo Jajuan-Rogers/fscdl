@@ -62,6 +62,15 @@ def test_text_input_buffer_editing_and_viewport() -> None:
         (b"\x1b", KeyEvent("ESCAPE")),
         (b"\x1b[27u", KeyEvent("ESCAPE")),
         (b"\x1b[27;1u", KeyEvent("ESCAPE")),
+        (b"\t", KeyEvent("TAB")),
+        (b"\x1b[9u", KeyEvent("TAB")),
+        (b"\x1b[9;1u", KeyEvent("TAB")),
+        (b"\x1b[Z", KeyEvent("SHIFT_TAB")),
+        (b"\x1b[9;2u", KeyEvent("SHIFT_TAB")),
+        (b"\x1b[A", KeyEvent("UP")),
+        (b"\x1b[B", KeyEvent("DOWN")),
+        (b"\x1bOA", KeyEvent("UP")),
+        (b"\x1bOB", KeyEvent("DOWN")),
         (b"\x03", KeyEvent("CTRL_C")),
         (b"\x7f", KeyEvent("BACKSPACE")),
         (b"\x08", KeyEvent("BACKSPACE")),
@@ -127,23 +136,30 @@ def test_dispatch_kitty_vs_non_kitty(monkeypatch: pytest.MonkeyPatch) -> None:
     assert live_mock.call_count == 1
 
 
-def test_live_fallback_view_renders_cleanly() -> None:
+def test_live_fallback_view_renders_title_and_artist_fields() -> None:
     console = Console(width=80, force_terminal=True, color_system="truecolor")
-    buf = TextInputBuffer("My Editable Track")
+    title_buf = TextInputBuffer("My Editable Track")
+    artist_buf = TextInputBuffer("Editable Artist")
     view = _build_live_rename_view(
         idx=2,
         total=5,
         is_playlist=True,
         original_clean="Original Track",
-        artist="Cool Artist",
-        buf=buf,
+        artist="ORIGINAL ARTIST",
+        buf=title_buf,
+        artist_buf=artist_buf,
+        active_field=1,
         width=80,
     )
     with console.capture() as cap:
         console.print(view)
     out = cap.get()
     assert "2/5" in out
+    assert "Title" in out
+    assert "Artist" in out
     assert "My Editable Track" in out
+    assert "Editable Artist" in out
+    assert "Tab" in out
     assert "Shift+Enter" in out
 
 
@@ -164,3 +180,105 @@ def test_prefetch_artwork_deduplicates_urls(monkeypatch: pytest.MonkeyPatch, tmp
     art_map = prefetch_artwork_map(targets, tmp_path)
     assert calls == ["https://cdn.example/cover.jpg"]
     assert "https://cdn.example/cover.jpg" in art_map
+
+
+def test_streaming_rename_downloads_first_then_backgrounds_rest_and_updates_artist(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import threading
+
+    from fscdl.config import Config
+    from fscdl.engine import DownloadEngine, TrackResult
+    from fscdl.renamer import rename_targets_with_downloads
+
+    cfg = Config(playlist_subfolder=True, embed_metadata=False, embed_thumbnail=False)
+    engine = DownloadEngine(cfg, output_dir=tmp_path, ffmpeg_available=False)
+    console = Console(width=100, no_color=True)
+
+    # Flat playlist extraction initially yields generic "Track #" placeholders
+    targets = [
+        TrackTarget(task_id="1", url="https://soundcloud.com/dj/t1", title="Track 1", uploader="", playlist_index=1, playlist_title="Demo Set", playlist_count=3, entry_id="101"),
+        TrackTarget(task_id="2", url="https://soundcloud.com/dj/t2", title="Track 2", uploader="", playlist_index=2, playlist_title="Demo Set", playlist_count=3, entry_id="102"),
+        TrackTarget(task_id="3", url="https://soundcloud.com/dj/t3", title="Track 3", uploader="", playlist_index=3, playlist_title="Demo Set", playlist_count=3, entry_id="103"),
+    ]
+
+    track1_done = threading.Event()
+    track2_started_during_prompt1 = threading.Event()
+    pl_dir = tmp_path / "Demo Set"
+    pl_dir.mkdir()
+
+    def fake_download_single(target: TrackTarget, *, is_playlist: bool, is_recovery: bool = False) -> TrackResult:
+        if target.entry_id == "101":
+            target.title = "Real Midnight Song"
+            target.uploader = "ALLCAPS DJ"
+            fp = pl_dir / "01 - ALLCAPS DJ - Real Midnight Song.m4a"
+            fp.write_bytes(b"a" * 2048)
+            track1_done.set()
+            return TrackResult(target=target, status="done", filepath=str(fp))
+        if target.entry_id == "102":
+            track2_started_during_prompt1.set()
+            target.title = "Second Real Song"
+            target.uploader = "COOL PRODUCER"
+            fp = pl_dir / "02 - COOL PRODUCER - Second Real Song.m4a"
+            fp.write_bytes(b"b" * 2048)
+            return TrackResult(target=target, status="done", filepath=str(fp))
+        return TrackResult(target=target, status="failed", error="track removed", error_kind="permanent")
+
+    monkeypatch.setattr(engine, "_download_single", fake_download_single)
+
+    prompt_count = 0
+    seen_titles_on_prompt: list[str] = []
+
+    def fake_title_input(_prompt: str) -> str:
+        nonlocal prompt_count
+        prompt_count += 1
+        if prompt_count == 1:
+            # Track 1 MUST already be downloaded before prompt 1 opens!
+            assert track1_done.is_set()
+            seen_titles_on_prompt.append(targets[0].title)
+            # Track 2 MUST already be downloading in the background while renaming track 1!
+            assert track2_started_during_prompt1.wait(timeout=2.0)
+            return "Better Midnight"
+        # Press 'q' on track 2 to stop renaming while keeping downloaded files intact
+        seen_titles_on_prompt.append(targets[1].title)
+        return "q"
+
+    def fake_artist_input(_prompt: str) -> str:
+        return "Proper DJ"
+
+    summary, interrupted = rename_targets_with_downloads(
+        engine,
+        targets,
+        is_playlist=True,
+        collection_title="Demo Set",
+        console=console,
+        playlist_url="https://soundcloud.com/dj/sets/demo",
+        playlist_id="999",
+        input_fn=fake_title_input,
+        artist_input_fn=fake_artist_input,
+    )
+
+    assert interrupted is False
+    # Prompt saw real fetched titles, never "Track 1" / "Track 2"!
+    assert seen_titles_on_prompt == ["Real Midnight Song", "Second Real Song"]
+    assert summary.succeeded == 2
+    assert summary.failed == 1
+
+    # Track 1 was renamed with BOTH new title and new artist!
+    renamed_fp = pl_dir / "01 - Proper DJ - Better Midnight.m4a"
+    assert renamed_fp.exists()
+    assert summary.results[0].filepath == str(renamed_fp)
+    assert summary.results[0].target.title == "Better Midnight"
+    assert summary.results[0].target.uploader == "Proper DJ"
+
+    # Track 2 kept its downloaded file untouched after stopping rename on track 2!
+    assert (pl_dir / "02 - COOL PRODUCER - Second Real Song.m4a").exists()
+
+    # Manifest recorded the renamed title, artist, and filename!
+    manifest_data = json.loads((pl_dir / ".fscdl-playlist.json").read_text(encoding="utf-8"))
+    t1_entry = manifest_data["tracks"]["soundcloud 101"]
+    assert t1_entry["title"] == "Better Midnight"
+    assert t1_entry["uploader"] == "Proper DJ"
+    assert t1_entry["filename"] == "01 - Proper DJ - Better Midnight.m4a"
+

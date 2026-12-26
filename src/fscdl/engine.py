@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import random
+import re
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -296,6 +300,81 @@ def _clean_downloaded_filename(path_str: str, *, overwrite: bool = False) -> str
         return path_str
 
 
+_INDEX_PREFIX_RE = re.compile(r"^(\d{1,5}\s*-\s*)")
+
+
+def update_audio_metadata(
+    filepath: Path,
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    ffmpeg_available: bool = True,
+    timeout: float = 30.0,
+) -> bool:
+    """Losslessly update embedded ``title`` / ``artist`` tags using ``ffmpeg -c copy``.
+
+    Preserves audio streams, existing tags, and embedded cover art without
+    re-encoding. Atomically replaces ``filepath`` on success and leaves the
+    original file untouched if ``ffmpeg`` is unavailable or fails.
+    """
+    if not ffmpeg_available or (title is None and artist is None):
+        return False
+    if not filepath.exists() or not filepath.is_file():
+        return False
+
+    suffix = filepath.suffix or ".m4a"
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=".fscdl-meta-",
+        suffix=suffix,
+        dir=str(filepath.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(filepath),
+        "-map",
+        "0",
+        "-map_metadata",
+        "0",
+        "-c",
+        "copy",
+    ]
+    if title is not None:
+        cmd.extend(["-metadata", f"title={title}"])
+    if artist is not None:
+        cmd.extend(["-metadata", f"artist={artist}"])
+    cmd.append(str(tmp_path))
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=timeout,
+        )
+        if proc.returncode == 0 and tmp_path.exists() and tmp_path.stat().st_size > 0:
+            os.replace(tmp_path, filepath)
+            return True
+    except Exception:
+        pass
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return False
+
+
 def _is_non_empty_file(path_str: str | None) -> bool:
     if not path_str:
         return False
@@ -467,6 +546,7 @@ class DownloadEngine:
         self.archive = DownloadArchive(config.resolved_archive_path(), enabled=config.use_archive)
         self._cancel = threading.Event()
         self._cooldown_lock = threading.Lock()
+        self._rename_lock = threading.Lock()
         self._cooldown_until = 0.0
         self._auth_token = normalize_auth_token(config.auth_token)
         self._has_cookies = bool(config.cookies_file or config.cookies_from_browser or self._auth_token)
@@ -475,6 +555,15 @@ class DownloadEngine:
     def cancel(self) -> None:
         """Signal all active workers to stop gracefully."""
         self._cancel.set()
+
+    def _effective_workers(self, count: int) -> int:
+        """Return the parallel worker count for ``count`` tracks."""
+        auto_parallel_cap = 64
+        if count <= 0:
+            return 1
+        if self.config.concurrency <= 0:
+            return max(1, min(count, auto_parallel_cap))
+        return max(1, min(self.config.concurrency, count))
 
     def _wait_cooldown(self) -> None:
         while not self._cancel.is_set():
@@ -824,6 +913,8 @@ class DownloadEngine:
                     if info.get("extractor_key"):
                         target.extractor = str(info["extractor_key"])
                     artwork_url = extract_artwork_url(info)
+                    if artwork_url:
+                        target.artwork_url = artwork_url
                     duration = info.get("duration")
 
                     # Extract resolved filepath(s)
@@ -978,6 +1069,108 @@ class DownloadEngine:
             attempts=total_attempts,
         )
 
+    def apply_track_rename(
+        self,
+        res: TrackResult,
+        *,
+        new_title: str | None = None,
+        new_artist: str | None = None,
+        is_playlist: bool = False,
+        update_tags: bool = True,
+    ) -> TrackResult:
+        """Apply edited ``title`` and/or ``artist`` to a downloaded ``TrackResult``.
+
+        - Renames the audio file on disk atomically (preserving any playlist index
+          prefix, stripping bracketed numeric IDs, and avoiding silent overwrites).
+        - Updates ``res.target.title``, ``res.target.uploader``, ``res.target.custom_stem``,
+          and ``res.filepath`` so previews, summaries, and ``.fscdl-playlist.json``
+          manifests reflect the new values everywhere.
+        - Losslessly updates embedded audio tags (``title`` / ``artist``) when
+          ``ffmpeg`` is available. Never loses the audio file if tagging fails.
+        """
+        target = res.target
+        orig_title = strip_bracketed_numbers(target.title or "").strip()
+        orig_artist = (target.uploader or "").strip()
+
+        final_title = orig_title
+        if new_title is not None:
+            raw_t = new_title.strip()
+            dot = raw_t.rfind(".")
+            if dot > 0 and raw_t[dot:].lower() in AUDIO_EXTENSIONS:
+                raw_t = raw_t[:dot].strip()
+            raw_t = strip_bracketed_numbers(raw_t).strip()
+            if raw_t:
+                final_title = raw_t
+
+        final_artist = orig_artist if new_artist is None else new_artist.strip()
+
+        title_changed = final_title != orig_title
+        artist_changed = final_artist != orig_artist
+        if not title_changed and not artist_changed:
+            return res
+
+        # Update target metadata immediately
+        target.title = final_title
+        target.uploader = final_artist
+
+        tmpl = self.config.filename_template or "%(uploader)s - %(title)s.%(ext)s"
+        tmpl_has_uploader = "%(uploader)s" in tmpl or "%(artist)s" in tmpl or "%(channel)s" in tmpl
+        if tmpl_has_uploader and final_artist:
+            if final_title.lower().startswith(f"{final_artist.lower()} - "):
+                stem_no_prefix = final_title
+            else:
+                stem_no_prefix = f"{final_artist} - {final_title}"
+        else:
+            stem_no_prefix = final_title
+
+        safe_stem = sanitize_filename(stem_no_prefix, fallback="track")
+        target.custom_stem = safe_stem
+
+        if not res.filepath:
+            return res
+
+        src = Path(res.filepath)
+        if not src.exists() or not src.is_file():
+            return res
+
+        ext = src.suffix
+        prefix = ""
+        if is_playlist and self.config.playlist_subfolder:
+            match = _INDEX_PREFIX_RE.match(src.stem)
+            if match:
+                prefix = match.group(1)
+            elif target.playlist_index is not None:
+                digits = max(2, len(str(target.playlist_count or 99)))
+                prefix = f"{target.playlist_index:0{digits}d} - "
+
+        desired_name = f"{prefix}{safe_stem}{ext}"
+        with self._rename_lock:
+            dst = src.with_name(desired_name)
+            if dst != src:
+                if dst.exists() and not self.config.overwrite:
+                    counter = 2
+                    while True:
+                        candidate = src.with_name(f"{prefix}{safe_stem} ({counter}){ext}")
+                        if not candidate.exists() or candidate == src:
+                            dst = candidate
+                            break
+                        counter += 1
+                try:
+                    src.replace(dst)
+                except OSError:
+                    dst = src
+            res.filepath = str(dst)
+
+        if update_tags and self.ffmpeg_available:
+            update_audio_metadata(
+                dst,
+                title=final_title,
+                artist=final_artist,
+                ffmpeg_available=self.ffmpeg_available,
+            )
+
+        return res
+
     def download_url(self, url: str) -> RunSummary:
         """Download a single track, playlist, artist, likes, or any yt-dlp URL."""
         started_at = time.monotonic()
@@ -1126,11 +1319,7 @@ class DownloadEngine:
 
             # Parallel pass for playlists / collections
             deferred_for_recovery: list[TrackResult] = []
-            auto_parallel_cap = 64
-            if self.config.concurrency <= 0:
-                workers = max(1, min(len(targets), auto_parallel_cap))
-            else:
-                workers = max(1, min(self.config.concurrency, len(targets)))
+            workers = self._effective_workers(len(targets))
 
             # When launching many tracks simultaneously, keep per-track fragment threads lean
             # so total open sockets stay fast instead of thrashing SoundCloud CDN.
