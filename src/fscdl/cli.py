@@ -561,7 +561,7 @@ def _handle_get(args: argparse.Namespace, console: Console) -> int:
     cfg = _apply_cli_overrides(cfg, args)
 
     # Determine output path from -o or saved config default_output
-    raw_output = args.output if args.output is not None else cfg.default_output
+    raw_output = (args.output or "").strip() or (cfg.default_output or "").strip()
     if not raw_output:
         console.print(
             "[bold #ff5252]✗[/] No output path specified and no default is configured.\n"

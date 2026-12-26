@@ -308,10 +308,18 @@ def load_config(path: Path | None = None) -> tuple[Config, str | None]:
     kwargs: dict[str, Any] = defaults.to_dict()
 
     for key, value in data.items():
-        if key not in valid_field_names:
+        norm_key = key.strip().lower().replace("-", "_")
+        if key in valid_field_names:
+            canonical = key
+        elif norm_key in KEY_ALIASES:
+            canonical = KEY_ALIASES[norm_key]
+            # Never let an alias overwrite an explicit canonical key in the same file.
+            if canonical in data:
+                continue
+        else:
             continue
         try:
-            kwargs[key] = _coerce_value(key, value)
+            kwargs[canonical] = _coerce_value(canonical, value)
         except ValueError as exc:
             warnings.append(str(exc))
 

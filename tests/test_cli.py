@@ -240,3 +240,61 @@ def test_cli_likes_resolves_and_respects_limit(
     assert seen_count == [3]
 
 
+def test_all_commands_omit_output_use_config_default(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from fscdl import cli
+    from fscdl.engine import RunSummary
+
+    cfg_path = tmp_path / "fscdl.json"
+    default_dir = tmp_path / "DefaultMusic"
+    # Test alias key ("output") directly in JSON to ensure manual edits work too.
+    cfg_path.write_text(
+        json.dumps({"output": str(default_dir), "auth_token": "2-test-tok"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("FSCDL_CONFIG", str(cfg_path))
+    monkeypatch.setattr(
+        cli,
+        "resolve_authenticated_likes_url",
+        lambda tok: ("https://soundcloud.com/me/likes", "Me"),
+    )
+
+    seen_dirs: list[Path] = []
+
+    def fake_probe(self, url: str):
+        return {
+            "_type": "playlist",
+            "id": "123",
+            "title": "Demo Set",
+            "webpage_url": url,
+            "entries": [
+                {"id": "1", "title": "Track 1", "uploader": "Art", "url": "https://soundcloud.com/art/1"}
+            ],
+        }
+
+    def fake_dl_url(self, url: str) -> RunSummary:
+        seen_dirs.append(self.output_dir)
+        return RunSummary(output_dir=self.output_dir, succeeded=1)
+
+    def fake_dl_targets(self, c_title, targets, *, is_playlist, **kwargs) -> RunSummary:
+        seen_dirs.append(self.output_dir)
+        return RunSummary(output_dir=self.output_dir, succeeded=len(targets))
+
+    monkeypatch.setattr(cli.DownloadEngine, "probe", fake_probe)
+    monkeypatch.setattr(cli.DownloadEngine, "download_url", fake_dl_url)
+    monkeypatch.setattr(cli.DownloadEngine, "download_targets", fake_dl_targets)
+
+    # Every download entry point works cleanly without -o!
+    assert main(["get", "https://soundcloud.com/art/1"]) == 0
+    assert main(["https://soundcloud.com/art/1"]) == 0
+    assert main(["diff", "https://soundcloud.com/art/sets/demo"]) == 0
+    assert main(["likes"]) == 0
+    assert main(["get", "https://soundcloud.com/art/1", "-o", ""]) == 0
+
+    assert len(seen_dirs) == 5
+    assert all(d == default_dir.resolve() for d in seen_dirs)
+    assert default_dir.is_dir()
+
+
+
